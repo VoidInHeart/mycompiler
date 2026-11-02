@@ -25,6 +25,7 @@ val regressionTests = mapOf(
     "semanticModelTest" to "org.buaa.semantic.SemanticModelTest",
     "semanticTest" to "org.buaa.semantic.SemanticAnalyzerTest",
     "irTest" to "org.buaa.ir.IrGeneratorTest",
+    "mipsTest" to "org.buaa.backend.mips.MipsGeneratorTest",
     "compilerTest" to "org.buaa.CompilerTest"
 ).map { (taskName, testClass) ->
     tasks.register<JavaExec>(taskName) {
@@ -44,6 +45,7 @@ tasks.test {
     exclude("org/buaa/parser/ParserTest*.class")
     exclude("org/buaa/semantic/*Test*.class")
     exclude("org/buaa/ir/*Test*.class")
+    exclude("org/buaa/backend/mips/*Test*.class")
     exclude("org/buaa/CompilerTest*.class")
 }
 
