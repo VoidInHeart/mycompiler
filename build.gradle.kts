@@ -24,6 +24,7 @@ val regressionTests = mapOf(
     "parserTest" to "org.buaa.parser.ParserTest",
     "semanticModelTest" to "org.buaa.semantic.SemanticModelTest",
     "semanticTest" to "org.buaa.semantic.SemanticAnalyzerTest",
+    "irTest" to "org.buaa.ir.IrGeneratorTest",
     "compilerTest" to "org.buaa.CompilerTest"
 ).map { (taskName, testClass) ->
     tasks.register<JavaExec>(taskName) {
@@ -42,6 +43,7 @@ tasks.test {
     // 以下测试使用 main 自行断言，不参与 JUnit 测试发现。
     exclude("org/buaa/parser/ParserTest*.class")
     exclude("org/buaa/semantic/*Test*.class")
+    exclude("org/buaa/ir/*Test*.class")
     exclude("org/buaa/CompilerTest*.class")
 }
 
