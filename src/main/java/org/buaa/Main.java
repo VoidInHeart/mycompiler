@@ -1,8 +1,12 @@
 package org.buaa;
 
+import org.buaa.ast.Ast;
+import org.buaa.backend.mips.MipsGenerator;
 import org.buaa.diagnostic.DiagnosticEngine;
+import org.buaa.ir.Ir;
+import org.buaa.ir.IrGenerator;
+import org.buaa.ir.IrPipeline;
 import org.buaa.lexer.Lexer;
-import org.buaa.lexer.Token;
 import org.buaa.parser.Parser;
 import org.buaa.semantic.SemanticAnalyzer;
 import org.buaa.semantic.SemanticResult;
@@ -10,69 +14,40 @@ import org.buaa.semantic.SemanticResult;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 
 public class Main {
 
-    private static final Path INPUT_FILE =
-            Path.of("testfile.txt");
-
-    private static final Path LEXER_OUTPUT =
-            Path.of("lexer.txt");
-
-    private static final Path PARSER_OUTPUT =
-            Path.of("parser.txt");
-
-    private static final Path SYMBOL_OUTPUT =
-            Path.of("symbol.txt");
-
-    private static final Path ERROR_OUTPUT =
-            Path.of("error.txt");
+    private static final Path INPUT_FILE = Path.of("testfile.txt");
+    private static final Path MIPS_OUTPUT = Path.of("mips.txt");
+    private static final Path LLVM_OUTPUT = Path.of("llvm_ir.txt");
+    private static final Path ERROR_OUTPUT = Path.of("error.txt");
 
     public static void main(String[] args) {
-
+        boolean emitLlvm = false;
+        for (String argument : args) {
+            if (argument.equals("--emit-llvm")) emitLlvm = true;
+            else throw new IllegalArgumentException("Unknown compiler option: " + argument);
+        }
         try {
-            String source =
-                    Files.readString(INPUT_FILE);
-
-            DiagnosticEngine diagnostics =
-                    new DiagnosticEngine();
-
-            Lexer lexer =
-                    new Lexer(source, diagnostics);
-
-            List<Token> tokens =
-                    lexer.tokenize();
-
-            // 三个阶段共享诊断；即使已有词法/语法错误，也继续分析完整 AST。
-            Parser parser = new Parser(tokens, diagnostics);
-            SemanticResult semantic = new SemanticAnalyzer(diagnostics).analyze(parser.parse());
-
-            // 当前阶段输出符号或错误，清理先前阶段的输出。
-            Files.deleteIfExists(LEXER_OUTPUT);
-            Files.deleteIfExists(PARSER_OUTPUT);
-
-            if (diagnostics.hasErrors()) {
-
-                diagnostics.writeTo(ERROR_OUTPUT);
-
-                Files.deleteIfExists(SYMBOL_OUTPUT);
-
-            } else {
-
-                semantic.writeSymbolsTo(SYMBOL_OUTPUT);
-
-                /*
-                 * 防止上一次运行遗留 error.txt。
-                 */
-                Files.deleteIfExists(ERROR_OUTPUT);
+            // 每次编译先清理旧结果，错误程序不能留下上一次的可执行目标。
+            for (String output : new String[]{"lexer.txt", "parser.txt", "symbol.txt", "mips.txt", "llvm_ir.txt", "error.txt"}) {
+                Files.deleteIfExists(Path.of(output));
             }
-
+            String source = Files.readString(INPUT_FILE);
+            DiagnosticEngine diagnostics = new DiagnosticEngine();
+            Ast.CompUnit ast = new Parser(new Lexer(source, diagnostics).tokenize(), diagnostics).parse();
+            SemanticResult semantic = new SemanticAnalyzer(diagnostics).analyze(ast);
+            if (diagnostics.hasErrors()) {
+                diagnostics.writeTo(ERROR_OUTPUT);
+                return;
+            }
+            Ir.Module module = new IrGenerator(semantic).generate(ast);
+            module = IrPipeline.unoptimized().run(module);
+            String assembly = new MipsGenerator().generate(module);
+            if (emitLlvm) Files.writeString(LLVM_OUTPUT, module.llvm());
+            Files.writeString(MIPS_OUTPUT, assembly);
         } catch (IOException e) {
-            throw new RuntimeException(
-                    "Failed to read or write file",
-                    e
-            );
+            throw new RuntimeException("Failed to read or write compiler files", e);
         }
     }
 

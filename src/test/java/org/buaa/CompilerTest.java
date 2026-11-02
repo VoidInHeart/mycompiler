@@ -3,6 +3,7 @@ package org.buaa;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -13,7 +14,7 @@ public final class CompilerTest {
     public static void main(String[] args) throws Exception {
         Path directory = Files.createTempDirectory("sysy-compiler-tests-");
         officialSamples(directory);
-        for (String name : List.of("symbol.txt", "error.txt", "parser.txt", "lexer.txt")) {
+        for (String name : List.of("symbol.txt", "error.txt", "parser.txt", "lexer.txt", "mips.txt", "llvm_ir.txt")) {
             Files.writeString(directory.resolve(name), "stale");
         }
         Files.writeString(directory.resolve("testfile.txt"), """
@@ -22,15 +23,17 @@ public final class CompilerTest {
                 int main(){static char text[N]="ab"; return 0;}
                 """);
         runCompiler(directory);
-        equal("""
-                1 N ConstInt
-                1 f IntFunc
-                2 p Int
-                2 x Int
-                3 c Char
-                4 text StaticCharArray
-                """, read(directory, "symbol.txt"), "valid symbol output");
-        absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt");
+        assemblyPresent(directory);
+        absent(directory, "error.txt", "parser.txt", "lexer.txt", "symbol.txt", "llvm_ir.txt");
+
+        runCompiler(directory, "--emit-llvm");
+        assemblyPresent(directory);
+        if (!read(directory, "llvm_ir.txt").contains("define i32 @main()")) {
+            throw new AssertionError("Explicit LLVM output missing main");
+        }
+        absent(directory, "error.txt", "parser.txt", "lexer.txt", "symbol.txt");
+        runCompiler(directory);
+        absent(directory, "llvm_ir.txt");
 
         Files.writeString(directory.resolve("testfile.txt"), """
                 const int c=1;
@@ -56,13 +59,13 @@ public final class CompilerTest {
         runCompiler(directory);
         equal("2 b\n3 f\n4 g\n7 c\n8 d\n9 e\n10 h\n11 i\n12 k\n13 a\n14 j\n15 l\n16 m\n17 n\n",
                 read(directory, "error.txt"), "all error categories are sorted across all phases");
-        absent(directory, "symbol.txt", "parser.txt", "lexer.txt", "llvm_ir.txt");
+        absent(directory, "symbol.txt", "parser.txt", "lexer.txt", "llvm_ir.txt", "mips.txt");
 
         Files.writeString(directory.resolve("testfile.txt"), "int main(){return 0;}");
         runCompiler(directory);
-        equal("", read(directory, "symbol.txt"), "main-only program produces an empty symbol file");
-        absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt");
-        System.out.println("Passed 5 compiler file protocol tests (including both official samples).");
+        assemblyPresent(directory);
+        absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt", "symbol.txt");
+        System.out.println("Passed 7 compiler file protocol tests (including both official samples and optional LLVM output).");
     }
 
     private static void officialSamples(Path directory) throws Exception {
@@ -82,9 +85,9 @@ public final class CompilerTest {
                 """);
         runCompiler(directory);
         equal("4 h\n5 i\n", read(directory, "error.txt"), "official error sample");
-        absent(directory, "symbol.txt", "parser.txt", "lexer.txt", "llvm_ir.txt");
+        absent(directory, "symbol.txt", "parser.txt", "lexer.txt", "llvm_ir.txt", "mips.txt");
 
-        // 测评机正确样例：库函数可调用但不输出，length 的作用域编号必须为 5。
+        // 测评机正确样例：包含运行时调用、静态局部变量和嵌套作用域。
         Files.writeString(directory.resolve("testfile.txt"), """
                 const int year = 2026, month = 9;
                 int day;
@@ -117,25 +120,19 @@ public final class CompilerTest {
         if (Files.exists(directory.resolve("error.txt"))) {
             throw new AssertionError("Official valid sample rejected:\n" + read(directory, "error.txt"));
         }
-        equal("""
-                1 year ConstInt
-                1 month ConstInt
-                1 day Int
-                1 getDay IntFunc
-                1 fun IntFunc
-                2 day StaticInt
-                5 length Int
-                """, read(directory, "symbol.txt"), "official valid symbol output");
-        absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt");
+        assemblyPresent(directory);
+        absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt", "symbol.txt");
     }
 
-    private static void runCompiler(Path directory) throws Exception {
+    private static void runCompiler(Path directory, String... options) throws Exception {
         String classpath = Arrays.stream(System.getProperty("java.class.path").split(File.pathSeparator))
                 .map(entry -> Path.of(entry).toAbsolutePath().toString())
                 .collect(Collectors.joining(File.pathSeparator));
         Path log = directory.resolve("process.log");
-        Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp", classpath, "Compiler").directory(directory.toFile())
+        List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", classpath, "Compiler"));
+        command.addAll(List.of(options));
+        Process process = new ProcessBuilder(command).directory(directory.toFile())
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         if (!process.waitFor(15, TimeUnit.SECONDS)) {
             process.destroyForcibly();
@@ -146,6 +143,13 @@ public final class CompilerTest {
 
     private static String read(Path directory, String file) throws Exception {
         return Files.readString(directory.resolve(file)).replace("\r\n", "\n");
+    }
+
+    private static void assemblyPresent(Path directory) throws Exception {
+        String assembly = read(directory, "mips.txt");
+        if (!assembly.contains(".globl main") || !assembly.contains("__fn_main:")) {
+            throw new AssertionError("Generated assembly is missing main");
+        }
     }
 
     private static void absent(Path directory, String... names) {

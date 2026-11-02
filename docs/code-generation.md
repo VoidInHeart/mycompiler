@@ -1,5 +1,13 @@
 # 代码生成
 
+## 编译入口和输出
+
+`Compiler` 默认读取当前目录的 `testfile.txt`，通过 LLVM IR 和空优化流水线生成 `mips.txt`。
+`Compiler --emit-llvm` 额外输出流水线之后的 `llvm_ir.txt`，方便检查后续优化效果。
+不输出 lexer/parser/symbol 文件；有前端诊断时只写 `error.txt`。
+每次运行在读源码前清理旧的分析结果、IR、MIPS 和诊断，避免无效输入留下旧目标代码。
+结构性语法错误仍沿用 Parser 的带位置异常，不编造课程未规定的错误码。
+
 ## LLVM IR
 
 `new IrGenerator(semantic).generate(ast)` 把通过诊断检查的 AST 转为 `Ir.Module`。

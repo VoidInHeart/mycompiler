@@ -19,6 +19,7 @@ import static org.buaa.ir.Ir.*;
 /** Lowers a successfully checked AST into memory-based LLVM IR with explicit control flow. */
 public final class IrGenerator {
     private record Visit(Ast.Expr expression, boolean finish) { }
+    private record Condition(Ast.Expr expression, BasicBlock start, BasicBlock yes, BasicBlock no) { }
     private final SemanticResult semantic;
     private final Ir.Module module = new Ir.Module();
     private final Map<Symbol, Value> addresses = new IdentityHashMap<>();
@@ -371,22 +372,28 @@ public final class IrGenerator {
     }
 
     private void condition(Ast.Expr expression, BasicBlock yes, BasicBlock no) {
-        if (expression instanceof Ast.GroupExpr group) condition(group.expression(), yes, no);
-        else if (expression instanceof Ast.BinaryExpr binary && binary.operator().type() == TokenType.AND) {
-            BasicBlock right = function.block();
-            condition(binary.left(), right, no);
-            current = right;
-            condition(binary.right(), yes, no);
-        } else if (expression instanceof Ast.BinaryExpr binary && binary.operator().type() == TokenType.OR) {
-            BasicBlock right = function.block();
-            condition(binary.left(), yes, right);
-            current = right;
-            condition(binary.right(), yes, no);
-        } else if (expression instanceof Ast.UnaryExpr unary && unary.operator().type() == TokenType.NOT) {
-            condition(unary.operand(), no, yes);
-        } else {
-            Value value = expression(expression);
-            emit(new Branch(compare(Predicate.NE, value, Value.constant(value.type(), 0)), yes, no));
+        Deque<Condition> pending = new ArrayDeque<>();
+        pending.push(new Condition(expression, current, yes, no));
+        while (!pending.isEmpty()) {
+            Condition condition = pending.pop();
+            current = condition.start();
+            Ast.Expr expr = condition.expression();
+            if (expr instanceof Ast.GroupExpr group) {
+                pending.push(new Condition(group.expression(), current, condition.yes(), condition.no()));
+            } else if (expr instanceof Ast.BinaryExpr binary && binary.operator().type() == TokenType.AND) {
+                BasicBlock right = function.block();
+                pending.push(new Condition(binary.right(), right, condition.yes(), condition.no()));
+                pending.push(new Condition(binary.left(), current, right, condition.no()));
+            } else if (expr instanceof Ast.BinaryExpr binary && binary.operator().type() == TokenType.OR) {
+                BasicBlock right = function.block();
+                pending.push(new Condition(binary.right(), right, condition.yes(), condition.no()));
+                pending.push(new Condition(binary.left(), current, condition.yes(), right));
+            } else if (expr instanceof Ast.UnaryExpr unary && unary.operator().type() == TokenType.NOT) {
+                pending.push(new Condition(unary.operand(), current, condition.no(), condition.yes()));
+            } else {
+                Value value = expression(expr);
+                emit(new Branch(compare(Predicate.NE, value, Value.constant(value.type(), 0)), condition.yes(), condition.no()));
+            }
         }
     }
 

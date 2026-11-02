@@ -56,6 +56,7 @@ public final class IrGeneratorTest {
                 "short-circuit right operand has a guarded incoming edge");
 
         compile("int main(){int a=" + "1+".repeat(12000) + "1; printf(\"%d\",a);return 0;}");
+        compile("int main(){if(" + "1&&".repeat(12000) + "1)printf(\"yes\");return 0;}");
         Ir.Module original = compile("int main(){return 0;}");
         require(IrPipeline.unoptimized().run(original) == original, "default pipeline preserves module");
         Ir.Module replacement = compile("int main(){return 0;}");

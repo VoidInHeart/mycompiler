@@ -41,3 +41,13 @@ bin/
 
 ### Mac OS ###
 .DS_Store
+
+### Local compiler inputs and generated outputs ###
+/testfile.txt
+/mips.txt
+/llvm_ir.txt
+/error.txt
+/lexer.txt
+/parser.txt
+/symbol.txt
+/instruction_statistics.json

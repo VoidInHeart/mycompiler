@@ -24,9 +24,39 @@ $javaSources = @(Get-ChildItem src/main/java -Recurse -Filter '*.java' | ForEach
 & 'D:/tool/java17/bin/java.exe' -cp build/judge Compiler
 ```
 
-编译器依次运行词法、语法、语义分析；正确程序输出 `symbol.txt`，
-有任何阶段的错误则仅输出 `error.txt`。输出文件位于运行命令的当前目录。
-本阶段不生成 LLVM IR，也不执行源程序。
+编译器依次运行词法、语法、语义分析、LLVM IR 生成和 MIPS 生成。
+正确程序默认只输出 `mips.txt`；有诊断错误时只输出 `error.txt`。
+输出文件位于运行命令的当前目录，每次运行清理旧的目标文件和 `lexer.txt`、`parser.txt`、`symbol.txt`。
+
+增加 `--emit-llvm` 参数可同时导出 `llvm_ir.txt`，用于检查中间代码；默认不生成该文件。
+
+```powershell
+& 'D:/tool/java17/bin/java.exe' -cp build/judge Compiler --emit-llvm
+```
+
+LLVM IR 使用独立的类型、指令、函数和基本块模型；MIPS 后端仅依赖 IR。
+中间保留 `IrPass` / `IrPipeline` 优化入口，当前默认不运行优化。
+支持函数调用与递归、数组与数组传参、静态局部变量、短路条件、循环、switch 贯穿以及字符转换。
+当前使用固定栈帧和临时值存栈，尚未实现寄存器分配。
+设计和内部调用约定见 [docs/code-generation.md](docs/code-generation.md)。
+
+## 使用 MARS 验证
+
+[完整测试程序](src/test/resources/codegen/classify.sy) 已补齐对话样例缺失的花括号、`main()` 和字符引号，
+对应的 [输入](src/test/resources/codegen/classify.in) 与 [期望输出](src/test/resources/codegen/classify.out) 一并保留。
+把该程序复制为根目录 `testfile.txt` 后编译，再运行提供的 BUAA MARS：
+
+```powershell
+Copy-Item src/test/resources/codegen/classify.sy testfile.txt
+& 'D:/tool/java17/bin/java.exe' -cp build/judge Compiler
+$marsJar = 'C:/Users/RoyCai/Desktop/2026秋季/编译技术/实验/assembly_execution/mars-2026-BUAA.jar'
+Get-Content -Raw src/test/resources/codegen/classify.in |
+    & 'D:/tool/java17/bin/java.exe' -jar $marsJar --no-copyright --messages-to-stderr `
+        --assemble-error-exit-code=2 --simulate-error-exit-code=3 mips.txt
+```
+
+MARS 自身日志走 stderr，源程序结果走 stdout；`score=29`，倒序为 `#7YX?2BB!9ZA`。
+该版本 MARS 使用 `--help` 等长选项，不使用旧版的 `nc`、`sm` 参数。
 
 ## 语义分析、符号表与活动记录
 
@@ -36,7 +66,7 @@ $javaSources = @(Get-ChildItem src/main/java -Recurse -Filter '*.java' | ForEach
 空 Block 也消耗编号；switch 本身不是文法中的 Block，其 case 内显式 Block 才创建作用域。
 函数先声明再检查函数体，支持直接递归；后面才声明的名字不可见。
 
-`symbol.txt` 每行格式为 `作用域序号 名字 类型名称`，字段间一个空格。
+独立调试时，`SemanticResult.symbolOutput()` 每行格式为 `作用域序号 名字 类型名称`，字段间一个空格。
 按作用域编号升序输出，同一作用域按声明顺序输出，使用作业规定的 15 种类型名称。
 `main` 是关键字，不进入符号表；main 的函数体仍建立作用域和活动记录。
 
@@ -48,12 +78,12 @@ $javaSources = @(Get-ChildItem src/main/java -Recurse -Filter '*.java' | ForEach
 
 语义阶段检查 b–h、l–n，和词法 a、语法 i/j/k 共用 `DiagnosticEngine`。
 名字重定义的函数体也会继续分析；三阶段错误汇总后按行号升序输出。
-错误程序不输出符号文件；每次运行清理旧的另一种结果以及 `lexer.txt`、`parser.txt`。
+正式编译入口不再输出符号文件；每次运行清理旧的分析结果和代码生成结果。
 
 活动记录使用目标机无关的逻辑槽位描述，包含调用者链接、返回地址、可选返回值、
 形参和各层 Block 的自动局部对象。数组形参占一个地址槽，局部数组占其长度对应的槽数。
 全局和静态局部对象保存在独立的静态存储表，不随函数活动记录退出而释放。
-这里保存的是布局描述，并未指定机器字节偏移、调用 ABI 或实际运行时调用栈。
+这里保存的是布局描述；MIPS 后端独立计算字节偏移和实际运行时调用栈。
 
 `new SemanticAnalyzer(diagnostics).analyze(ast)` 返回 `SemanticResult`，可以查询：
 
@@ -96,11 +126,15 @@ $testClasspath = (Resolve-Path build/semantic-tests).Path
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.parser.ParserTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.semantic.SemanticModelTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.semantic.SemanticAnalyzerTest
+& 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.ir.IrGeneratorTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.CompilerTest
+$env:MARS_JAR = 'C:/Users/RoyCai/Desktop/2026秋季/编译技术/实验/assembly_execution/mars-2026-BUAA.jar'
+& 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.backend.mips.MipsGeneratorTest
 ```
 
-也可执行 `./gradlew.bat check`，会包含上述四组测试；可以通过
-`parserTest`、`semanticModelTest`、`semanticTest`、`compilerTest` 分别执行。
+也可执行 `./gradlew.bat check`，会包含上述六组测试；可以通过
+`parserTest`、`semanticModelTest`、`semanticTest`、`irTest`、`mipsTest`、`compilerTest` 分别执行。
+`mipsTest` 在未设置 `MARS_JAR` 时仅验证生成阶段；设置后运行实际汇编输出对比。
 
 ## 提交目录
 

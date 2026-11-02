@@ -345,17 +345,22 @@ public final class ParserTest {
         Files.writeString(directory.resolve("error.txt"), "stale");
         Files.writeString(directory.resolve("lexer.txt"), "stale");
         Files.writeString(directory.resolve("parser.txt"), "stale");
+        Files.writeString(directory.resolve("symbol.txt"), "stale");
+        Files.writeString(directory.resolve("llvm_ir.txt"), "stale");
         runCompiler(directory);
-        equal("", Files.readString(directory.resolve("symbol.txt")), "main does not appear in symbols");
+        check(Files.readString(directory.resolve("mips.txt")).contains("__fn_main:"), "main has target code");
         check(!Files.exists(directory.resolve("error.txt")), "clear stale errors");
         check(!Files.exists(directory.resolve("lexer.txt")), "clear legacy lexer output");
         check(!Files.exists(directory.resolve("parser.txt")), "clear legacy parser output");
+        check(!Files.exists(directory.resolve("symbol.txt")), "clear legacy symbol output");
+        check(!Files.exists(directory.resolve("llvm_ir.txt")), "LLVM export is opt-in");
         Files.writeString(directory.resolve("testfile.txt"),
                 "int main(){\nint x=1\nif(x & 1)x=2;\nreturn 0;}");
         runCompiler(directory);
         equal("2 i\n3 a\n", normalize(Files.readString(directory.resolve("error.txt"))),
                 "entry point runs parser even after lexical errors");
         check(!Files.exists(directory.resolve("symbol.txt")), "clear stale symbol output");
+        check(!Files.exists(directory.resolve("mips.txt")), "clear target code after errors");
         Files.writeString(directory.resolve("testfile.txt"), "int main(){return 0;}");
         runCompiler(directory);
         check(!Files.exists(directory.resolve("error.txt")), "clear error file after correction");
