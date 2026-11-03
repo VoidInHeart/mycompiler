@@ -5,7 +5,7 @@ import org.buaa.lexer.Token;
 import java.util.List;
 import java.util.Objects;
 
-/** 每次成功声明对应唯一对象，绑定关系和存储位置均使用该对象身份。 */
+/** 每次成功声明对应唯一对象，语义绑定和 IR 地址映射均使用该对象身份。 */
 public final class Symbol {
     public enum Kind { CONSTANT, VARIABLE, STATIC_VARIABLE, PARAMETER, FUNCTION, RUNTIME_FUNCTION }
 

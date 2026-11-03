@@ -22,7 +22,7 @@ import static org.buaa.semantic.ValueType.*;
 
 /**
  * 按源码顺序遍历 AST，不预声明后续函数；函数本身先入表，以支持递归调用。
- * 作用域栈、活动记录栈和循环/switch 上下文栈彼此独立，错误不会中断遍历。
+ * 作用域栈、当前函数返回类型和循环/switch 上下文彼此独立，错误不会中断遍历。
  */
 public final class SemanticAnalyzer {
     private enum Control { LOOP, SWITCH }
@@ -30,14 +30,11 @@ public final class SemanticAnalyzer {
 
     private final DiagnosticEngine diagnostics;
     private final SymbolTable symbols = new SymbolTable();
-    private final Deque<ActivationRecord> activeFrames = new ArrayDeque<>();
     private final Deque<Control> controls = new ArrayDeque<>();
-    private final List<ActivationRecord> frames = new ArrayList<>();
-    private final List<StorageSlot> staticStorage = new ArrayList<>();
+    private final List<Symbol> staticObjects = new ArrayList<>();
     private final Map<Ast.Node, Symbol> bindings = new IdentityHashMap<>();
     private final Map<Ast.Expr, ExpressionInfo> expressions = new IdentityHashMap<>();
-    private final Map<Symbol, StorageSlot> storage = new IdentityHashMap<>();
-    private long staticSlotCount;
+    private ValueType currentReturnType;
     private Ast.CompUnit root;
     private SemanticResult result;
 
@@ -60,7 +57,7 @@ public final class SemanticAnalyzer {
             function(function);
         }
         function(unit.mainFunction());
-        result = new SemanticResult(symbols.scopes(), frames, staticStorage, bindings, expressions, storage);
+        result = new SemanticResult(symbols.scopes(), staticObjects, bindings, expressions);
         return result;
     }
 
@@ -88,8 +85,8 @@ public final class SemanticAnalyzer {
             }
             // 当前声明在自己的初值中可见，但此时还没有可用于常量折叠的初值。
             symbol.setInitialValue(initializer(symbol, definition.initializer()));
-            if (!duplicate) {
-                allocate(symbol);
+            if (!duplicate && (symbol.scopeId() == 1 || symbol.kind() == Symbol.Kind.STATIC_VARIABLE)) {
+                staticObjects.add(symbol);
             }
         }
     }
@@ -144,15 +141,13 @@ public final class SemanticAnalyzer {
         }).toList();
         Symbol symbol = new Symbol(1, function.name(), Symbol.Kind.FUNCTION,
                 ValueType.from(function.returnType().type()), parameters, null);
-        // main 为关键字，只创建活动记录的函数描述，不插入全局符号表。
+        // main 为关键字，保留函数绑定供 IR 使用，不插入全局符号表。
         if (!function.isMain() && !symbols.define(symbol)) {
             report(function.name(), REDEFINED_NAME);
         }
         bindings.put(function, symbol);
         Scope scope = symbols.enterScope();
-        ActivationRecord frame = new ActivationRecord(symbol, scope.id());
-        frames.add(frame);
-        activeFrames.push(frame);
+        currentReturnType = symbol.type();
         try {
             for (int i = 0; i < function.parameters().size(); i++) {
                 Ast.Parameter parameter = function.parameters().get(i);
@@ -160,7 +155,6 @@ public final class SemanticAnalyzer {
                         parameters.get(i), List.of(), parameter.array() ? null : Integer.valueOf(1));
                 if (symbols.define(formal)) {
                     bindings.put(parameter, formal);
-                    allocate(formal);
                 } else {
                     report(parameter.name(), REDEFINED_NAME);
                 }
@@ -173,23 +167,9 @@ public final class SemanticAnalyzer {
                 diagnostics.report(function.body().span().end().line(), MISSING_RETURN);
             }
         } finally {
-            activeFrames.pop();
+            currentReturnType = null;
             symbols.exitScope();
         }
-    }
-
-    private void allocate(Symbol symbol) {
-        StorageSlot slot;
-        if (symbol.scopeId() == 1 || symbol.kind() == Symbol.Kind.STATIC_VARIABLE) {
-            int size = symbol.arrayLength() == null ? 1 : Math.max(1, symbol.arrayLength());
-            slot = new StorageSlot(symbol, symbol.scopeId() == 1 ? StorageSlot.Area.GLOBAL
-                    : StorageSlot.Area.STATIC_LOCAL, staticSlotCount, size, false);
-            staticSlotCount += size;
-            staticStorage.add(slot);
-        } else {
-            slot = activeFrames.getFirst().allocate(symbol);
-        }
-        storage.put(symbol, slot);
     }
 
     private void blockItems(Ast.Block block) {
@@ -250,7 +230,7 @@ public final class SemanticAnalyzer {
                 report(statement, INVALID_BREAK_CONTINUE);
             }
         } else if (statement instanceof Ast.ReturnStmt returned) {
-            ValueType expected = activeFrames.getFirst().function().type();
+            ValueType expected = currentReturnType;
             ExpressionInfo actual = returned.value() == null
                     ? new ExpressionInfo(VOID, null) : expression(returned.value());
             if (expected == VOID && returned.value() != null) {

@@ -58,7 +58,7 @@ Get-Content -Raw src/test/resources/codegen/classify.in |
 MARS 自身日志走 stderr，源程序结果走 stdout；`score=29`，倒序为 `#7YX?2BB!9ZA`。
 该版本 MARS 使用 `--help` 等长选项，不使用旧版的 `nc`、`sm` 参数。
 
-## 语义分析、符号表与活动记录
+## 语义分析、符号表与静态对象
 
 `SemanticAnalyzer` 按源码顺序遍历 AST，使用栈式符号表解析标识符。
 全局作用域编号为 1，每进入一个新作用域就递增，退出后不复用编号；
@@ -68,11 +68,11 @@ MARS 自身日志走 stderr，源程序结果走 stdout；`score=29`，倒序为
 
 独立调试时，`SemanticResult.symbolOutput()` 每行格式为 `作用域序号 名字 类型名称`，字段间一个空格。
 按作用域编号升序输出，同一作用域按声明顺序输出，使用作业规定的 15 种类型名称。
-`main` 是关键字，不进入符号表；main 的函数体仍建立作用域和活动记录。
+`main` 是关键字，不进入符号表；main 的函数体仍建立作用域，并保留函数节点的符号绑定。
 
 运行时函数 `get_int/get_char/get_string/put_int/put_char/put_str` 可直接调用，
 并兼容配套库的 `put_string` 名称。`RuntimeLibrary` 提供独立签名表，
-与普通函数一样检查实参数量、类型及返回类型，但不输出库符号，不消耗作用域编号或活动记录。
+与普通函数一样检查实参数量、类型及返回类型，但不输出库符号，不消耗作用域编号或进入静态对象列表。
 这些约定见 [grammar.md](grammar.md) 第 0 节；原始 PDF 复核结果见
 [docs/semantic-audit.md](docs/semantic-audit.md)。
 
@@ -80,17 +80,16 @@ MARS 自身日志走 stderr，源程序结果走 stdout；`score=29`，倒序为
 名字重定义的函数体也会继续分析；三阶段错误汇总后按行号升序输出。
 正式编译入口不再输出符号文件；每次运行清理旧的分析结果和代码生成结果。
 
-活动记录使用目标机无关的逻辑槽位描述，包含调用者链接、返回地址、可选返回值、
-形参和各层 Block 的自动局部对象。数组形参占一个地址槽，局部数组占其长度对应的槽数。
-全局和静态局部对象保存在独立的静态存储表，不随函数活动记录退出而释放。
-这里保存的是布局描述；MIPS 后端独立计算字节偏移和实际运行时调用栈。
+语义阶段保存全局和静态局部对象的符号列表，保留类型、数组长度和初值，不分配槽位或计算偏移。
+返回语句检查只记录当前函数的返回类型。局部对象由 IR 生成阶段转换为 `alloca`，
+实际栈帧、对齐、参数区和临时值存储由 MIPS 后端统一计算，方便后续优化和目标扩展。
 
 `new SemanticAnalyzer(diagnostics).analyze(ast)` 返回 `SemanticResult`，可以查询：
 
 - `scopes()`：所有历史作用域及其中的符号。
 - `symbolOf(node)`：声明、形参、函数、LVal 和函数调用绑定的符号。
 - `expressionInfo(expr)`：表达式类型及可选编译期常量值。
-- `activationRecords()` / `staticStorage()` / `storageOf(symbol)`：函数布局和对象存储位置。
+- `staticObjects()`：按声明遍历顺序保存的全局对象和 static 局部对象符号，不包含布局信息。
 
 常量折叠支持字符转义、显式转换、char 模 256 回绕和常量数组元素读取；
 初值保留字符串截断、部分初始化补零、全局/静态对象默认零初始化的信息。

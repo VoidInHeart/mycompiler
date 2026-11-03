@@ -11,7 +11,7 @@ import static org.buaa.semantic.ValueType.*;
 
 /**
  * PDF 第 1–2、7 页的运行时签名。它们参与名字和类型检查，但不是源程序中的声明，
- * 不进入用户 Scope，不消耗作用域编号，不生成活动记录，也不输出到 symbol.txt。
+ * 不进入用户 Scope，不消耗作用域编号，不进入静态对象列表，也不输出到 symbol.txt。
  */
 public final class RuntimeLibrary {
     private RuntimeLibrary() { }

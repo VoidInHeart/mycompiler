@@ -7,6 +7,7 @@ import org.buaa.parser.Parser;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 /** 语义回归使用独立的预期输出，覆盖各错误类别及跨阶段错误恢复。 */
@@ -21,7 +22,7 @@ public final class SemanticAnalyzerTest {
         runtimeFunctions();
         symbolOutput();
         bindingsAndScopes();
-        storageAndConstants();
+        staticObjectsAndConstants();
         comparisonAndLogicalResults();
         allErrorsTogether();
         typeErrors();
@@ -108,7 +109,8 @@ public final class SemanticAnalyzerTest {
                 """, result.semantic().symbolOutput(), "scope order, declaration order and all 15 type names");
         equal(8, result.semantic().scopes().size(), "empty scopes still consume an id");
         check(result.semantic().scopes().get(0).lookupLocal("main") == null, "main is not a symbol");
-        equal(4, result.semantic().activationRecords().size(), "main still has an activation record");
+        Symbol main = result.semantic().symbolOf(result.ast().mainFunction());
+        check(main.isFunction() && main.type() == ValueType.INT, "main retains a typed function binding");
     }
 
     private static void runtimeFunctions() throws Exception {
@@ -136,14 +138,12 @@ public final class SemanticAnalyzerTest {
                 5 text CharArray
                 """, result.semantic().symbolOutput(), "runtime signatures do not appear in symbol output");
         equal(5, result.semantic().scopes().size(), "runtime signatures do not consume scope ids");
-        equal(4, result.semantic().activationRecords().size(), "runtime functions do not allocate source frames");
-        equal(0, result.semantic().staticStorage().size(), "runtime functions do not allocate static objects");
+        equal(0, result.semantic().staticObjects().size(), "runtime functions and automatic locals are not static objects");
         Ast.CallExpr readInt = (Ast.CallExpr) ((Ast.ReturnStmt) result.ast().functions().get(0)
                 .body().items().get(0)).value();
         Symbol bound = result.semantic().symbolOf(readInt);
         check(bound != null && bound.isRuntimeFunction() && bound.isFunction() && bound.type() == ValueType.INT,
                 "runtime call retains a typed symbol binding");
-        check(result.semantic().storageOf(bound) == null, "runtime function has no object slot");
         equal(ValueType.INT, result.semantic().expressionInfo(readInt).type(), "runtime result type");
 
         String prefix = "int main(){\nint n=0, a[2]; char c='a', text[8];\n";
@@ -205,7 +205,7 @@ public final class SemanticAnalyzerTest {
         equal(2, result.semantic().scopes().get(2).parentId(), "nested scope parent");
     }
 
-    private static void storageAndConstants() throws Exception {
+    private static void staticObjectsAndConstants() throws Exception {
         Result result = valid("""
                 const char wrap=(char)255+(char)1, neg=-(char)1, product=(char)200*(char)2;
                 const char text[4]="a\\n", shortText[1]="ab", exactText[2]="ab";
@@ -239,21 +239,21 @@ public final class SemanticAnalyzerTest {
         equal(0, initial(global, "nul", 0), "zero escape");
         equal(92, initial(global, "slash", 0), "backslash escape");
         equal(39, initial(global, "quote", 0), "quote escape");
-        ActivationRecord frame = result.semantic().activationRecords().get(0);
-        equal(11L, frame.slotCount(), "header + two parameters + local array + nested + const + dynamic");
-        equal(6, frame.slots().size(), "only automatic objects belong to the frame");
-        check(frame.slots().get(1).indirect(), "array parameter passes an address");
-        equal(3L, frame.slots().get(0).offset(), "parameter follows header");
         Scope function = result.semantic().scopes().get(1);
         Symbol count = function.lookupLocal("count");
-        equal(StorageSlot.Area.STATIC_LOCAL, result.semantic().storageOf(count).area(), "static storage area");
         equal(0, initial(function, "count", 0), "static implicit zero");
         equal(0, initial(function, "saved", 4), "static partial array zero fill");
         check(initial(function, "local", 0) == null, "automatic uninitialized value remains unknown");
         check(initial(function, "dynamic", 0) == null, "runtime initializer remains unknown");
         Symbol nestedStatic = result.semantic().scopes().get(2).lookupLocal("count");
-        check(result.semantic().storageOf(count).offset() != result.semantic().storageOf(nestedStatic).offset(),
-                "same static spelling in different scopes has different storage");
+        check(count != nestedStatic && count.kind() == Symbol.Kind.STATIC_VARIABLE
+                && nestedStatic.kind() == Symbol.Kind.STATIC_VARIABLE,
+                "same static spelling in different scopes retains distinct symbols");
+        List<Symbol> expectedStaticObjects = new ArrayList<>(global.symbols().stream()
+                .filter(symbol -> !symbol.isFunction()).toList());
+        expectedStaticObjects.addAll(List.of(count, function.lookupLocal("saved"), nestedStatic));
+        equal(expectedStaticObjects, result.semantic().staticObjects(),
+                "static objects retain declaration order and exclude functions, parameters and automatic locals");
         valid("const int huge[1000000000]={7}; int main(){return 0;}");
     }
 

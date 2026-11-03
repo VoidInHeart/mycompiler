@@ -10,34 +10,28 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 保存作用域历史、声明/使用绑定、表达式类型及存储布局，供后续阶段直接查询。 */
+/** 保存作用域历史、声明/使用绑定、表达式信息和静态对象声明，供后续阶段直接查询。 */
 public final class SemanticResult {
     private final List<Scope> scopes;
-    private final List<ActivationRecord> activationRecords;
-    private final List<StorageSlot> staticStorage;
+    private final List<Symbol> staticObjects;
     private final Map<Ast.Node, Symbol> bindings;
     private final Map<Ast.Expr, ExpressionInfo> expressions;
-    private final Map<Symbol, StorageSlot> storage;
 
-    SemanticResult(List<Scope> scopes, List<ActivationRecord> activationRecords,
-                   List<StorageSlot> staticStorage, Map<Ast.Node, Symbol> bindings,
-                   Map<Ast.Expr, ExpressionInfo> expressions, Map<Symbol, StorageSlot> storage) {
+    SemanticResult(List<Scope> scopes, List<Symbol> staticObjects, Map<Ast.Node, Symbol> bindings,
+                   Map<Ast.Expr, ExpressionInfo> expressions) {
         this.scopes = List.copyOf(scopes);
-        this.activationRecords = List.copyOf(activationRecords);
-        this.staticStorage = List.copyOf(staticStorage);
+        this.staticObjects = List.copyOf(staticObjects);
         // AST 是 record，普通 HashMap 会递归计算整棵子树的 hashCode。
         // 按节点身份索引既保留精确绑定，也避免长表达式导致栈溢出。
         this.bindings = Collections.unmodifiableMap(new IdentityHashMap<>(bindings));
         this.expressions = Collections.unmodifiableMap(new IdentityHashMap<>(expressions));
-        this.storage = Collections.unmodifiableMap(new IdentityHashMap<>(storage));
     }
 
     public List<Scope> scopes() { return scopes; }
-    public List<ActivationRecord> activationRecords() { return activationRecords; }
-    public List<StorageSlot> staticStorage() { return staticStorage; }
+    /** 全局对象和 static 局部对象，按声明遍历顺序保存；不包含布局或偏移。 */
+    public List<Symbol> staticObjects() { return staticObjects; }
     public Symbol symbolOf(Ast.Node node) { return bindings.get(node); }
     public ExpressionInfo expressionInfo(Ast.Expr expression) { return expressions.get(expression); }
-    public StorageSlot storageOf(Symbol symbol) { return storage.get(symbol); }
 
     public String symbolOutput() {
         StringBuilder output = new StringBuilder();

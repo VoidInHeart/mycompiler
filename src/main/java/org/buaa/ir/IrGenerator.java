@@ -41,8 +41,7 @@ public final class IrGenerator {
     }
 
     public Ir.Module generate(Ast.CompUnit unit) {
-        for (var slot : semantic.staticStorage()) {
-            Symbol symbol = slot.symbol();
+        for (Symbol symbol : semantic.staticObjects()) {
             Type type = objectType(symbol);
             Value address = new Value(type.pointer(), "@g" + module.globals().size() + "_" + symbol.name());
             addresses.put(symbol, address);

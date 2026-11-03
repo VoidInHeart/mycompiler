@@ -14,6 +14,9 @@
 模块包含运行时声明、全局对象、函数、基本块及带类型的指令；`module.llvm()` 输出 LLVM 文本。
 MIPS 后端与优化阶段使用结构化 IR，无需再次遍历 AST 或解析 LLVM 文本。
 
+语义接口提供 `symbolOf`、`expressionInfo` 和 `staticObjects()`，后者只包含静态对象的符号。
+语义阶段不再分配逻辑槽位或维护活动记录；IR 生成和 MIPS 布局各自负责对应阶段的对象表示。
+
 IR 使用 `i32` 表示 int，`i8` 表示无符号 char，比较结果使用 `i1`，随后零扩展为语言规定的 int。
 char 算术先零扩展到 `i32`，运算后截断到 `i8`；char 到 int 转换使用 `zext`。
 数组对象为 `[N x T]`，数组形参为 `T*`；`getelementptr` 区分数组对象的 `0,index` 和指针形参的 `index`。
