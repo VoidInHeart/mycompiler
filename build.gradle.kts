@@ -25,6 +25,9 @@ val regressionTests = mapOf(
     "semanticModelTest" to "org.buaa.semantic.SemanticModelTest",
     "semanticTest" to "org.buaa.semantic.SemanticAnalyzerTest",
     "irTest" to "org.buaa.ir.IrGeneratorTest",
+    "scalarOptimizerTest" to "org.buaa.ir.ScalarOptimizerTest",
+    "loopOptimizerTest" to "org.buaa.ir.LoopOptimizerTest",
+    "inductionOptimizerTest" to "org.buaa.ir.InductionOptimizerTest",
     "mipsTest" to "org.buaa.backend.mips.MipsGeneratorTest",
     "compilerTest" to "org.buaa.CompilerTest"
 ).map { (taskName, testClass) ->

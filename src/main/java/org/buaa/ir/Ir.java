@@ -67,6 +67,7 @@ public final class Ir {
         private final List<Value> parameters;
         private final List<BasicBlock> blocks = new ArrayList<>();
         private int nextValue;
+        private int nextBlock;
 
         public Function(Signature signature) {
             this.signature = signature;
@@ -79,7 +80,7 @@ public final class Ir {
         public List<BasicBlock> blocks() { return blocks; }
         public Value temporary(Type type) { return new Value(type, "%v" + nextValue++); }
         public BasicBlock block() {
-            BasicBlock block = new BasicBlock("b" + blocks.size());
+            BasicBlock block = new BasicBlock("b" + nextBlock++);
             blocks.add(block);
             return block;
         }
@@ -113,7 +114,7 @@ public final class Ir {
     public record Alloca(Value result, Type allocatedType) implements Instruction { }
     public record Load(Value result, Value address) implements Instruction { }
     public record Store(Value value, Value address) implements Instruction { }
-    public enum BinaryOp { ADD, SUB, MUL, SDIV, SREM }
+    public enum BinaryOp { ADD, SUB, MUL, SDIV, SREM, SHL, ASHR, LSHR, AND }
     public record Binary(Value result, BinaryOp operation, Value left, Value right) implements Instruction { }
     public enum Predicate { EQ, NE, SLT, SLE, SGT, SGE }
     public record Compare(Value result, Predicate predicate, Value left, Value right) implements Instruction { }

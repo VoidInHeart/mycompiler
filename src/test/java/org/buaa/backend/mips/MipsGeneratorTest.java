@@ -2,6 +2,7 @@ package org.buaa.backend.mips;
 
 import org.buaa.ir.Ir;
 import org.buaa.ir.IrGeneratorTest;
+import org.buaa.ir.IrPipeline;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -84,23 +85,51 @@ public final class MipsGeneratorTest {
                 int main(){char s[8];get_string(s,8);put_str(s);put_string(s);return 0;}
                 """, "abc\n", "abc\nabc\n"));
 
+        cases.add(new Case("loop-boundaries", """
+                int weighted(int n,int x){int sum=0;int i=0;
+                  while(i<n){sum=sum+i*3+(x*x+1);i=i+1;}return sum;}
+                int dozen(int x){int i=0;while(i<12){x=x+3*i;i=i+1;}return x+i;}
+                int main(){int x=get_int();int a=0;int i=0;
+                  while(i<3){a=a*10+i;i=i+1;}
+                  int j=2147483646;int b=0;
+                  while(j<2147483647){b=b+j*2;j=j+1;}
+                  printf("%d %d %d %d %d %d\\n",weighted(0,x),weighted(4,x),a,b,j,dozen(x));return 0;}
+                """, "2\n", "0 38 12 -4 2147483647 212\n"));
+        cases.add(new Case("guarded-division-alias", """
+                int touch(int a[],int b[]){int x=a[0];b[0]=x+1;return a[0]+x;}
+                int main(){int n=get_int();int q=0;int i=0;int a[1]={4};
+                  while(i<n){q=q+12/n;i=i+1;}
+                  printf("%d %d\\n",q,touch(a,a));return 0;}
+                """, "0\n", "0 9\n"));
+        cases.add(new Case("signed-powers-of-two", """
+                void show(int x){printf("%d %d %d %d\\n",x/8,x%8,x/65536,x%65536);return;}
+                int main(){int x=get_int();show(x);show(-x);show(-2147483647-1);return 0;}
+                """, "65539\n", "8192 3 1 3\n-8192 -3 -1 -3\n-268435456 0 -32768 0\n"));
+
         String jar = args.length == 0 ? System.getenv("MARS_JAR") : args[0];
         Path directory = Files.createTempDirectory("sysy-mips-tests-");
         int executed = 0;
         for (Case test : cases) {
             Ir.Module module = IrGeneratorTest.compile(test.source());
-            String assembly = new MipsGenerator().generate(module);
-            require(assembly.contains(".globl main") && assembly.contains("__fn_main:"), "entry points");
-            if (test.name().equals("classify")) require(assembly.contains("lbu ") && assembly.contains("sb "), "packed unsigned char arrays");
-            Files.writeString(directory.resolve(test.name() + ".ll"), module.llvm());
-            Path output = directory.resolve(test.name() + ".s");
-            Files.writeString(output, assembly);
-            if (jar != null && !jar.isBlank()) {
-                execute(Path.of(jar).toAbsolutePath(), output, test, false);
-                executed++;
-                if (test.name().equals("classify") || test.name().equals("recursive-calls")) {
-                    execute(Path.of(jar).toAbsolutePath(), output, test, true);
+            for (boolean optimized : List.of(false, true)) {
+                if (optimized) {
+                    module = IrPipeline.optimized().run(module);
+                    IrGeneratorTest.verifyOptimized(module);
+                }
+                String assembly = new MipsGenerator().generate(module);
+                require(assembly.contains(".globl main") && assembly.contains("__fn_main:"), "entry points");
+                if (test.name().equals("classify")) require(assembly.contains("lbu ") && assembly.contains("sb "), "packed unsigned char arrays");
+                String base = test.name() + (optimized ? "-opt" : "-O0");
+                Files.writeString(directory.resolve(base + ".ll"), module.llvm());
+                Path output = directory.resolve(base + ".s");
+                Files.writeString(output, assembly);
+                if (jar != null && !jar.isBlank()) {
+                    execute(Path.of(jar).toAbsolutePath(), output, test, false);
                     executed++;
+                    if (test.name().equals("classify") || test.name().equals("recursive-calls")) {
+                        execute(Path.of(jar).toAbsolutePath(), output, test, true);
+                        executed++;
+                    }
                 }
             }
         }
@@ -110,8 +139,9 @@ public final class MipsGeneratorTest {
     }
 
     private static void execute(Path jar, Path assembly, Case test, boolean delayed) throws Exception {
-        Path stdout = assembly.resolveSibling(test.name() + (delayed ? "-delayed" : "") + ".stdout");
-        Path stderr = assembly.resolveSibling(test.name() + (delayed ? "-delayed" : "") + ".stderr");
+        String base = assembly.getFileName() + (delayed ? "-delayed" : "");
+        Path stdout = assembly.resolveSibling(base + ".stdout");
+        Path stderr = assembly.resolveSibling(base + ".stderr");
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-jar", jar.toString(), "--no-copyright", "--messages-to-stderr", "--assemble-error-exit-code=2",
                 "--simulate-error-exit-code=3", "--max-steps=5000000"));

@@ -94,15 +94,7 @@ public final class MipsGenerator {
             read(i.value(), "$t1");
             line("  " + (i.value().type().equals(Type.I8) || i.value().type().equals(Type.I1) ? "sb" : "sw") + " $t1, 0($t0)");
         } else if (instruction instanceof Binary i) {
-            read(i.left(), "$t0");
-            read(i.right(), "$t1");
-            switch (i.operation()) {
-                case ADD -> line("  addu $t2, $t0, $t1");
-                case SUB -> line("  subu $t2, $t0, $t1");
-                case MUL -> { line("  mult $t0, $t1"); line("  mflo $t2"); }
-                case SDIV -> { line("  div $t0, $t1"); line("  mflo $t2"); }
-                case SREM -> { line("  div $t0, $t1"); line("  mfhi $t2"); }
-            }
+            binary(i);
             normalize(i.result().type(), "$t2");
             save(i.result(), "$t2");
         } else if (instruction instanceof Compare i) {
@@ -145,6 +137,46 @@ public final class MipsGenerator {
             if (i.value() != null) read(i.value(), "$v0");
             transfer("j " + returnLabel());
         } else throw new IllegalArgumentException("Unsupported IR instruction: " + instruction.getClass());
+    }
+
+    private void binary(Binary i) {
+        read(i.left(), "$t0");
+        String shift = switch (i.operation()) {
+            case SHL -> "sll";
+            case LSHR -> "srl";
+            case ASHR -> "sra";
+            default -> null;
+        };
+        if (shift != null) {
+            if (i.operation() == BinaryOp.ASHR && !i.left().type().equals(Type.I32)) {
+                int padding = i.left().type().equals(Type.I8) ? 24 : 31;
+                line("  sll $t0, $t0, " + padding);
+                line("  sra $t0, $t0, " + padding);
+            }
+            if (i.right().isConstant()) line("  " + shift + " $t2, $t0, " + i.right().name());
+            else {
+                read(i.right(), "$t1");
+                line("  " + shift + "v $t2, $t0, $t1");
+            }
+            return;
+        }
+        if (i.operation() == BinaryOp.AND && i.right().isConstant()) {
+            int mask = Integer.parseInt(i.right().name());
+            if ((mask & 0xffff) == mask) {
+                line("  andi $t2, $t0, " + mask);
+                return;
+            }
+        }
+        read(i.right(), "$t1");
+        switch (i.operation()) {
+            case ADD -> line("  addu $t2, $t0, $t1");
+            case SUB -> line("  subu $t2, $t0, $t1");
+            case MUL -> { line("  mult $t0, $t1"); line("  mflo $t2"); }
+            case SDIV -> { line("  div $t0, $t1"); line("  mflo $t2"); }
+            case SREM -> { line("  div $t0, $t1"); line("  mfhi $t2"); }
+            case AND -> line("  and $t2, $t0, $t1");
+            default -> throw new IllegalArgumentException("Unsupported binary operation: " + i.operation());
+        }
     }
 
     private void call(Call call) {

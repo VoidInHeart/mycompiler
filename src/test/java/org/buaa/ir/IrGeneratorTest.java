@@ -7,6 +7,7 @@ import org.buaa.parser.Parser;
 import org.buaa.semantic.SemanticAnalyzer;
 
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 
@@ -58,7 +59,7 @@ public final class IrGeneratorTest {
         compile("int main(){int a=" + "1+".repeat(12000) + "1; printf(\"%d\",a);return 0;}");
         compile("int main(){if(" + "1&&".repeat(12000) + "1)printf(\"yes\");return 0;}");
         Ir.Module original = compile("int main(){return 0;}");
-        require(IrPipeline.unoptimized().run(original) == original, "default pipeline preserves module");
+        require(IrPipeline.unoptimized().run(original) == original, "empty pipeline preserves module");
         Ir.Module replacement = compile("int main(){return 0;}");
         require(new IrPipeline(List.of(ignored -> replacement)).run(original) == replacement, "pass replacement reaches backend");
         System.out.println("Passed LLVM IR generation checks (types, storage, control flow, long expressions, passes).");
@@ -96,6 +97,36 @@ public final class IrGeneratorTest {
                             returned.value() == null ? Type.VOID : returned.value().type()), "return type");
                     if (instruction instanceof Call call) require(call.callee().parameterTypes().equals(
                             call.arguments().stream().map(Value::type).toList()), "call argument types");
+                }
+            }
+        }
+    }
+
+    /** Loop cloning, motion and global substitution must maintain LLVM's definition-use dominance. */
+    public static void verifyOptimized(Ir.Module module) {
+        verifyControlFlow(module);
+        for (Function function : module.functions()) {
+            ControlFlow flow = new ControlFlow(function);
+            require(flow.reachable().size() == function.blocks().size(), "unreachable block after cleanup");
+            record Definition(BasicBlock block, int position) { }
+            var definitions = new HashMap<Value, Definition>();
+            Set<String> labels = new HashSet<>();
+            for (BasicBlock block : function.blocks()) {
+                require(labels.add(block.name()), "duplicate block label");
+                for (int index = 0; index < block.instructions().size(); index++) {
+                    Value value = block.instructions().get(index).result();
+                    if (value != null) definitions.put(value, new Definition(block, index));
+                }
+            }
+            for (BasicBlock block : function.blocks()) {
+                for (int index = 0; index < block.instructions().size(); index++) {
+                    for (Value value : IrOps.operands(block.instructions().get(index))) {
+                        if (!value.name().startsWith("%") || function.parameters().contains(value)) continue;
+                        Definition definition = definitions.get(value);
+                        require(definition != null && flow.dominates(definition.block(), block)
+                                        && (definition.block() != block || definition.position() < index),
+                                value.name() + " does not dominate its use in " + function.signature().name() + "/" + block.name());
+                    }
                 }
             }
         }

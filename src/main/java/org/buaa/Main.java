@@ -24,8 +24,10 @@ public class Main {
 
     public static void main(String[] args) {
         boolean emitLlvm = false;
+        boolean optimize = true;
         for (String argument : args) {
             if (argument.equals("--emit-llvm")) emitLlvm = true;
+            else if (argument.equals("-O0")) optimize = false;
             else throw new IllegalArgumentException("Unknown compiler option: " + argument);
         }
         try {
@@ -42,7 +44,7 @@ public class Main {
                 return;
             }
             Ir.Module module = new IrGenerator(semantic).generate(ast);
-            module = IrPipeline.unoptimized().run(module);
+            module = (optimize ? IrPipeline.optimized() : IrPipeline.unoptimized()).run(module);
             String assembly = new MipsGenerator().generate(module);
             if (emitLlvm) Files.writeString(LLVM_OUTPUT, module.llvm());
             Files.writeString(MIPS_OUTPUT, assembly);

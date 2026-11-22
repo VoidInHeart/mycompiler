@@ -32,6 +32,18 @@ public final class CompilerTest {
             throw new AssertionError("Explicit LLVM output missing main");
         }
         absent(directory, "error.txt", "parser.txt", "lexer.txt", "symbol.txt");
+
+        Files.writeString(directory.resolve("testfile.txt"),
+                "int main(){int k=3;int unused=get_int();if(k==3)k=k*14;return k;}");
+        runCompiler(directory, "--emit-llvm");
+        String optimized = read(directory, "llvm_ir.txt");
+        if (!optimized.contains("ret i32 42") || optimized.contains("mul i32") || !optimized.contains("call i32 @get_int")) {
+            throw new AssertionError("Expected propagated constant result and preserved input call:\n" + optimized);
+        }
+        runCompiler(directory, "-O0", "--emit-llvm");
+        if (!read(directory, "llvm_ir.txt").contains("mul i32") || !read(directory, "mips.txt").contains("mult ")) {
+            throw new AssertionError("-O0 must bypass optimization for both emitters");
+        }
         runCompiler(directory);
         absent(directory, "llvm_ir.txt");
 
@@ -65,7 +77,7 @@ public final class CompilerTest {
         runCompiler(directory);
         assemblyPresent(directory);
         absent(directory, "error.txt", "parser.txt", "lexer.txt", "llvm_ir.txt", "symbol.txt");
-        System.out.println("Passed 7 compiler file protocol tests (including both official samples and optional LLVM output).");
+        System.out.println("Passed compiler entry-point checks (file protocol, official samples, optimized output and -O0).");
     }
 
     private static void officialSamples(Path directory) throws Exception {

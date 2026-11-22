@@ -24,18 +24,18 @@ $javaSources = @(Get-ChildItem src/main/java -Recurse -Filter '*.java' | ForEach
 & 'D:/tool/java17/bin/java.exe' -cp build/judge Compiler
 ```
 
-编译器依次运行词法、语法、语义分析、LLVM IR 生成和 MIPS 生成。
+编译器依次运行词法、语法、语义分析、LLVM IR 生成、中间代码优化和 MIPS 生成。
 正确程序默认只输出 `mips.txt`；有诊断错误时只输出 `error.txt`。
 输出文件位于运行命令的当前目录，每次运行清理旧的目标文件和 `lexer.txt`、`parser.txt`、`symbol.txt`。
 
-增加 `--emit-llvm` 参数可同时导出 `llvm_ir.txt`，用于检查中间代码；默认不生成该文件。
+增加 `--emit-llvm` 可同时导出生成 MIPS 所用的 `llvm_ir.txt`。加上 `-O0` 可关闭优化，对照同一源程序生成的 IR 和汇编。
 
 ```powershell
 & 'D:/tool/java17/bin/java.exe' -cp build/judge Compiler --emit-llvm
 ```
 
 LLVM IR 使用独立的类型、指令、函数和基本块模型；MIPS 后端仅依赖 IR。
-中间保留 `IrPass` / `IrPipeline` 优化入口，当前默认不运行优化。
+默认流水线在基本块内和跨基本块传播常量、折叠表达式、消除重复计算与死赋值，并对可识别的自然循环执行展开、外提和归纳变量优化。
 支持函数调用与递归、数组与数组传参、静态局部变量、短路条件、循环、switch 贯穿以及字符转换。
 当前使用固定栈帧和临时值存栈，尚未实现寄存器分配。
 设计和内部调用约定见 [docs/code-generation.md](docs/code-generation.md)。
@@ -126,14 +126,16 @@ $testClasspath = (Resolve-Path build/semantic-tests).Path
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.semantic.SemanticModelTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.semantic.SemanticAnalyzerTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.ir.IrGeneratorTest
+& 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.ir.ScalarOptimizerTest
+& 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.ir.LoopOptimizerTest
+& 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.ir.InductionOptimizerTest
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.CompilerTest
 $env:MARS_JAR = 'C:/Users/RoyCai/Desktop/2026秋季/编译技术/实验/assembly_execution/mars-2026-BUAA.jar'
 & 'D:/tool/java17/bin/java.exe' -cp $testClasspath org.buaa.backend.mips.MipsGeneratorTest
 ```
 
-也可执行 `./gradlew.bat check`，会包含上述六组测试；可以通过
-`parserTest`、`semanticModelTest`、`semanticTest`、`irTest`、`mipsTest`、`compilerTest` 分别执行。
-`mipsTest` 在未设置 `MARS_JAR` 时仅验证生成阶段；设置后运行实际汇编输出对比。
+也可执行 `./gradlew.bat check` 运行上述九组测试。三个优化测试任务分别为 `scalarOptimizerTest`、`loopOptimizerTest` 和 `inductionOptimizerTest`。
+`mipsTest` 检查两种模式生成的代码和优化后的 SSA 定义支配关系。设置 `MARS_JAR` 后，还会实际运行两套汇编并逐项对照期望输出。
 
 ## 提交目录
 
