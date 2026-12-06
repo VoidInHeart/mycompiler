@@ -45,7 +45,7 @@ public class Main {
             }
             Ir.Module module = new IrGenerator(semantic).generate(ast);
             module = (optimize ? IrPipeline.optimized() : IrPipeline.unoptimized()).run(module);
-            String assembly = new MipsGenerator().generate(module);
+            String assembly = new MipsGenerator(optimize).generate(module);
             if (emitLlvm) Files.writeString(LLVM_OUTPUT, module.llvm());
             Files.writeString(MIPS_OUTPUT, assembly);
         } catch (IOException e) {

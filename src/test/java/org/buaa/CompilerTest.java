@@ -1,5 +1,8 @@
 package org.buaa;
 
+import org.buaa.backend.mips.MipsGenerator;
+import org.buaa.ir.IrGeneratorTest;
+
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,8 +36,8 @@ public final class CompilerTest {
         }
         absent(directory, "error.txt", "parser.txt", "lexer.txt", "symbol.txt");
 
-        Files.writeString(directory.resolve("testfile.txt"),
-                "int main(){int k=3;int unused=get_int();if(k==3)k=k*14;return k;}");
+        String optionSource = "int main(){int k=3;int unused=get_int();if(k==3)k=k*14;return k;}";
+        Files.writeString(directory.resolve("testfile.txt"), optionSource);
         runCompiler(directory, "--emit-llvm");
         String optimized = read(directory, "llvm_ir.txt");
         if (!optimized.contains("ret i32 42") || optimized.contains("mul i32") || !optimized.contains("call i32 @get_int")) {
@@ -44,6 +47,8 @@ public final class CompilerTest {
         if (!read(directory, "llvm_ir.txt").contains("mul i32") || !read(directory, "mips.txt").contains("mult ")) {
             throw new AssertionError("-O0 must bypass optimization for both emitters");
         }
+        equal(new MipsGenerator(false).generate(IrGeneratorTest.compile(optionSource)), read(directory, "mips.txt"),
+                "-O0 must select the stack-only MIPS backend");
         runCompiler(directory);
         absent(directory, "llvm_ir.txt");
 

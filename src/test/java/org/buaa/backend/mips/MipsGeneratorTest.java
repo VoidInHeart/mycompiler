@@ -105,6 +105,25 @@ public final class MipsGeneratorTest {
                 void show(int x){printf("%d %d %d %d\\n",x/8,x%8,x/65536,x%65536);return;}
                 int main(){int x=get_int();show(x);show(-x);show(-2147483647-1);return 0;}
                 """, "65539\n", "8192 3 1 3\n-8192 -3 -1 -3\n-268435456 0 -32768 0\n"));
+        cases.add(new Case("register-loop", """
+                int walk(int n,int step){char c=(char)250;int i=0;int sum=0;
+                  while(i<n){if(i%2==0)c=c+(char)step;else c=c+(char)1;
+                    sum=sum+(int)c;i=i+1;}return sum;}
+                int main(){int n=get_int();printf("%d %d\\n",walk(n,3),walk(0,7));return 0;}
+                """, "7\n", "530 0\n"));
+        // The 17 integer arguments remain live across a recursive call that uses the same registers.
+        // Reversing them at each call makes overlapping lifetimes and lost callee saves observable.
+        cases.add(new Case("register-pressure", """
+                int recur(int depth,int a,int b,int c,int d,int e,int f,int g,int h,int i,int j,
+                          int k,int l,int m,int n,int o,int p,int q,int unused){
+                  int child=0;
+                  if(depth>0)child=recur(depth-1,q,p,o,n,m,l,k,j,i,h,g,f,e,d,c,b,a,1234);
+                  return child+a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l
+                       +13*m+14*n+15*o+16*p+17*q;}
+                int main(){int x=get_int();
+                  put_int(recur(2,x,x+1,x+2,x+3,x+4,x+5,x+6,x+7,x+8,x+9,x+10,x+11,
+                                x+12,x+13,x+14,x+15,x+16,999));return 0;}
+                """, "1\n", "4539"));
 
         String jar = args.length == 0 ? System.getenv("MARS_JAR") : args[0];
         Path directory = Files.createTempDirectory("sysy-mips-tests-");
@@ -116,13 +135,27 @@ public final class MipsGeneratorTest {
                     module = IrPipeline.optimized().run(module);
                     IrGeneratorTest.verifyOptimized(module);
                 }
-                String assembly = new MipsGenerator().generate(module);
+                MipsGenerator backend = optimized ? new MipsGenerator() : new MipsGenerator(false);
+                String assembly = backend.generate(module);
                 require(assembly.contains(".globl main") && assembly.contains("__fn_main:"), "entry points");
                 if (test.name().equals("classify")) require(assembly.contains("lbu ") && assembly.contains("sb "), "packed unsigned char arrays");
                 String base = test.name() + (optimized ? "-opt" : "-O0");
                 Files.writeString(directory.resolve(base + ".ll"), module.llvm());
                 Path output = directory.resolve(base + ".s");
                 Files.writeString(output, assembly);
+                if (optimized && test.name().equals("register-loop")) {
+                    String stackOnly = new MipsGenerator(false).generate(module);
+                    long before = wordMemoryOperations(functionBody(stackOnly, "walk"));
+                    long after = wordMemoryOperations(functionBody(assembly, "walk"));
+                    require(after < before, "register allocation should reduce loop word loads/stores: "
+                            + before + " -> " + after);
+                    Path stackOutput = directory.resolve("register-loop-same-ir-stack.s");
+                    Files.writeString(stackOutput, stackOnly);
+                    if (jar != null && !jar.isBlank()) {
+                        execute(Path.of(jar).toAbsolutePath(), stackOutput, test, false);
+                        executed++;
+                    }
+                }
                 if (jar != null && !jar.isBlank()) {
                     execute(Path.of(jar).toAbsolutePath(), output, test, false);
                     executed++;
@@ -136,6 +169,19 @@ public final class MipsGeneratorTest {
         System.out.println("Passed MIPS generation for " + cases.size() + " programs; MARS executions: " + executed + ".");
         System.out.println("Artifacts: " + directory);
         if (executed == 0) System.out.println("Set MARS_JAR or pass the jar path to enable execution tests.");
+    }
+
+    /** Exclude parameter setup and callee saves so that only the emitted basic blocks are compared. */
+    private static String functionBody(String assembly, String function) {
+        int start = assembly.indexOf("__bb_" + function + "_");
+        int end = assembly.indexOf("__return_" + function + ":", start);
+        require(start >= 0 && end > start, "function body missing: " + function);
+        return assembly.substring(start, end);
+    }
+
+    private static long wordMemoryOperations(String assembly) {
+        return assembly.lines().map(String::stripLeading)
+                .filter(line -> line.startsWith("lw ") || line.startsWith("sw ")).count();
     }
 
     private static void execute(Path jar, Path assembly, Case test, boolean delayed) throws Exception {

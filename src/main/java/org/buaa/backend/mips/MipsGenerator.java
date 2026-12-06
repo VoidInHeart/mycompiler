@@ -3,17 +3,23 @@ package org.buaa.backend.mips;
 import org.buaa.ir.Ir;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.buaa.ir.Ir.*;
 
-/** Baseline MARS backend: fixed frames, word-sized SSA spills, packed byte char objects. */
+/** MARS backend with function-wide register allocation, word-sized spills and packed byte objects. */
 public final class MipsGenerator {
+    private final boolean allocateRegisters;
     private final StringBuilder out = new StringBuilder();
     private final Map<String, String> globals = new HashMap<>();
     private final Map<String, Signature> definitions = new HashMap<>();
     private Function function;
     private Frame frame;
+
+    public MipsGenerator() { this(true); }
+
+    public MipsGenerator(boolean allocateRegisters) { this.allocateRegisters = allocateRegisters; }
 
     public String generate(Ir.Module module) {
         out.setLength(0);
@@ -57,7 +63,7 @@ public final class MipsGenerator {
 
     private void function(Function function) {
         this.function = function;
-        frame = new Frame(function);
+        frame = new Frame(function, allocateRegisters ? GlobalRegisterAllocator.allocate(function) : Map.of());
         line("");
         line("# @" + function.signature().name() + ", frame=" + frame.size + " bytes");
         label(functionLabel(function.signature().name()));
@@ -65,17 +71,20 @@ public final class MipsGenerator {
         memory("sw", "$ra", "$sp", frame.size - 4);
         memory("sw", "$fp", "$sp", frame.size - 8);
         line("  move $fp, $sp");
+        frame.savedRegisters.forEach((register, offset) -> memory("sw", register, "$fp", offset));
         for (int i = 0; i < function.parameters().size(); i++) {
             Value parameter = function.parameters().get(i);
-            memory("lw", "$t0", "$fp", Math.addExact(frame.size, Math.multiplyExact(i, 4)));
-            if (parameter.type().equals(Type.I8)) line("  andi $t0, $t0, 255");
-            save(parameter, "$t0");
+            String target = destination(parameter, "$t0");
+            memory("lw", target, "$fp", Math.addExact(frame.size, Math.multiplyExact(i, 4)));
+            normalize(parameter.type(), target);
+            save(parameter, target);
         }
         for (BasicBlock block : function.blocks()) {
             label(blockLabel(block));
             for (Instruction instruction : block.instructions()) instruction(instruction);
         }
         label(returnLabel());
+        frame.savedRegisters.forEach((register, offset) -> memory("lw", register, "$fp", offset));
         line("  move $sp, $fp");
         memory("lw", "$ra", "$sp", frame.size - 4);
         memory("lw", "$fp", "$sp", frame.size - 8);
@@ -86,61 +95,76 @@ public final class MipsGenerator {
     private void instruction(Instruction instruction) {
         if (instruction instanceof Alloca) return; // Object space is reserved once in the frame.
         if (instruction instanceof Load i) {
-            read(i.address(), "$t0");
-            line("  " + (i.result().type().equals(Type.I8) || i.result().type().equals(Type.I1) ? "lbu" : "lw") + " $t1, 0($t0)");
-            save(i.result(), "$t1");
-        } else if (instruction instanceof Store i) {
-            read(i.address(), "$t0");
-            read(i.value(), "$t1");
-            line("  " + (i.value().type().equals(Type.I8) || i.value().type().equals(Type.I1) ? "sb" : "sw") + " $t1, 0($t0)");
-        } else if (instruction instanceof Binary i) {
-            binary(i);
-            normalize(i.result().type(), "$t2");
-            save(i.result(), "$t2");
-        } else if (instruction instanceof Compare i) {
-            read(i.left(), "$t0");
-            read(i.right(), "$t1");
-            switch (i.predicate()) {
-                case EQ -> { line("  xor $t2, $t0, $t1"); line("  sltiu $t2, $t2, 1"); }
-                case NE -> { line("  xor $t2, $t0, $t1"); line("  sltu $t2, $zero, $t2"); }
-                case SLT -> line("  slt $t2, $t0, $t1");
-                case SGT -> line("  slt $t2, $t1, $t0");
-                case SLE -> { line("  slt $t2, $t1, $t0"); line("  xori $t2, $t2, 1"); }
-                case SGE -> { line("  slt $t2, $t0, $t1"); line("  xori $t2, $t2, 1"); }
+            String target = destination(i.result(), "$t1");
+            String slot = frame.scalarRegisters.get(i.address());
+            if (slot != null) move(target, slot);
+            else {
+                String address = source(i.address(), "$t0");
+                memory(bytes(i.result().type()) == 1 ? "lbu" : "lw", target, address, 0);
             }
-            save(i.result(), "$t2");
+            save(i.result(), target);
+        } else if (instruction instanceof Store i) {
+            String slot = frame.scalarRegisters.get(i.address());
+            if (slot != null) readInto(i.value(), slot);
+            else {
+                String address = source(i.address(), "$t0");
+                String value = source(i.value(), "$t1");
+                memory(bytes(i.value().type()) == 1 ? "sb" : "sw", value, address, 0);
+            }
+        } else if (instruction instanceof Binary i) {
+            String target = destination(i.result(), "$t2");
+            binary(i, target);
+            normalize(i.result().type(), target);
+            save(i.result(), target);
+        } else if (instruction instanceof Compare i) {
+            String left = source(i.left(), "$t0");
+            String right = source(i.right(), "$t1");
+            String target = destination(i.result(), "$t2");
+            switch (i.predicate()) {
+                case EQ -> { op("xor", target, left, right); op("sltiu", target, target, "1"); }
+                case NE -> { op("xor", target, left, right); op("sltu", target, "$zero", target); }
+                case SLT -> op("slt", target, left, right);
+                case SGT -> op("slt", target, right, left);
+                case SLE -> { op("slt", target, right, left); op("xori", target, target, "1"); }
+                case SGE -> { op("slt", target, left, right); op("xori", target, target, "1"); }
+            }
+            save(i.result(), target);
         } else if (instruction instanceof Cast i) {
-            read(i.operand(), "$t0");
-            normalize(i.operation() == CastOp.TRUNC ? i.result().type() : i.operand().type(), "$t0");
-            save(i.result(), "$t0");
+            String target = destination(i.result(), "$t0");
+            readInto(i.operand(), target);
+            normalize(i.operation() == CastOp.TRUNC ? i.result().type() : i.operand().type(), target);
+            save(i.result(), target);
         } else if (instruction instanceof Gep i) {
-            read(i.base(), "$t0");
-            read(i.index(), "$t1");
+            String base = source(i.base(), "$t0");
+            String index = source(i.index(), "$t1");
             Type element = i.result().type().element();
-            if (bytes(element) == 4) line("  sll $t1, $t1, 2");
-            else if (bytes(element) != 1) throw new IllegalArgumentException("Unsupported GEP element: " + element);
-            line("  addu $t2, $t0, $t1");
-            save(i.result(), "$t2");
+            if (bytes(element) == 4) {
+                op("sll", "$t1", index, "2");
+                index = "$t1";
+            } else if (bytes(element) != 1) throw new IllegalArgumentException("Unsupported GEP element: " + element);
+            String target = destination(i.result(), "$t2");
+            op("addu", target, base, index);
+            save(i.result(), target);
         } else if (instruction instanceof Call i) {
             call(i);
         } else if (instruction instanceof Jump i) {
             transfer("j " + blockLabel(i.target()));
         } else if (instruction instanceof Branch i) {
-            read(i.condition(), "$t0");
+            String condition = source(i.condition(), "$t0");
             // Use a nearby conditional target and absolute jumps, avoiding the 16-bit branch range limit.
             String nearby = blockLabel(i.whenTrue()) + "_edge_" + frame.nextEdge++;
-            transfer("beq $t0, $zero, " + nearby);
+            transfer("beq " + condition + ", $zero, " + nearby);
             transfer("j " + blockLabel(i.whenTrue()));
             label(nearby);
             transfer("j " + blockLabel(i.whenFalse()));
         } else if (instruction instanceof Return i) {
-            if (i.value() != null) read(i.value(), "$v0");
+            if (i.value() != null) readInto(i.value(), "$v0");
             transfer("j " + returnLabel());
         } else throw new IllegalArgumentException("Unsupported IR instruction: " + instruction.getClass());
     }
 
-    private void binary(Binary i) {
-        read(i.left(), "$t0");
+    private void binary(Binary i, String target) {
+        String left = source(i.left(), "$t0");
         String shift = switch (i.operation()) {
             case SHL -> "sll";
             case LSHR -> "srl";
@@ -150,31 +174,31 @@ public final class MipsGenerator {
         if (shift != null) {
             if (i.operation() == BinaryOp.ASHR && !i.left().type().equals(Type.I32)) {
                 int padding = i.left().type().equals(Type.I8) ? 24 : 31;
-                line("  sll $t0, $t0, " + padding);
+                op("sll", "$t0", left, Integer.toString(padding));
                 line("  sra $t0, $t0, " + padding);
+                left = "$t0";
             }
-            if (i.right().isConstant()) line("  " + shift + " $t2, $t0, " + i.right().name());
-            else {
-                read(i.right(), "$t1");
-                line("  " + shift + "v $t2, $t0, $t1");
-            }
+            if (i.right().isConstant()) op(shift, target, left, i.right().name());
+            else op(shift + "v", target, left, source(i.right(), "$t1"));
             return;
         }
         if (i.operation() == BinaryOp.AND && i.right().isConstant()) {
             int mask = Integer.parseInt(i.right().name());
             if ((mask & 0xffff) == mask) {
-                line("  andi $t2, $t0, " + mask);
+                op("andi", target, left, Integer.toString(mask));
                 return;
             }
         }
-        read(i.right(), "$t1");
+        String right = source(i.right(), "$t1");
         switch (i.operation()) {
-            case ADD -> line("  addu $t2, $t0, $t1");
-            case SUB -> line("  subu $t2, $t0, $t1");
-            case MUL -> { line("  mult $t0, $t1"); line("  mflo $t2"); }
-            case SDIV -> { line("  div $t0, $t1"); line("  mflo $t2"); }
-            case SREM -> { line("  div $t0, $t1"); line("  mfhi $t2"); }
-            case AND -> line("  and $t2, $t0, $t1");
+            case ADD -> op("addu", target, left, right);
+            case SUB -> op("subu", target, left, right);
+            case MUL -> { line("  mult " + left + ", " + right); line("  mflo " + target); }
+            case SDIV, SREM -> {
+                line("  div " + left + ", " + right);
+                line((i.operation() == BinaryOp.SDIV ? "  mflo " : "  mfhi ") + target);
+            }
+            case AND -> op("and", target, left, right);
             default -> throw new IllegalArgumentException("Unsupported binary operation: " + i.operation());
         }
     }
@@ -182,12 +206,12 @@ public final class MipsGenerator {
     private void call(Call call) {
         if (definitions.containsKey(call.callee().name())) {
             for (int i = 0; i < call.arguments().size(); i++) {
-                read(call.arguments().get(i), "$t0");
-                memory("sw", "$t0", "$sp", Math.multiplyExact(i, 4));
+                String value = source(call.arguments().get(i), "$t0");
+                memory("sw", value, "$sp", Math.multiplyExact(i, 4));
             }
             transfer("jal " + functionLabel(call.callee().name()));
         } else {
-            for (int i = 0; i < call.arguments().size(); i++) read(call.arguments().get(i), "$a" + i);
+            for (int i = 0; i < call.arguments().size(); i++) readInto(call.arguments().get(i), "$a" + i);
             int service = switch (call.callee().name()) {
                 case "get_int" -> 5;
                 case "get_char" -> 12;
@@ -206,18 +230,38 @@ public final class MipsGenerator {
         }
     }
 
-    private void read(Value value, String register) {
-        if (value.isConstant()) line("  li " + register + ", " + value.name());
-        else if (globals.containsKey(value.name())) line("  la " + register + ", " + globals.get(value.name()));
-        else if (frame.objects.containsKey(value)) addOffset(register, "$fp", frame.objects.get(value));
+    private String destination(Value value, String scratch) { return frame.registers.getOrDefault(value, scratch); }
+
+    /** Allocated operands can be read in place. All other values are materialized in scratch. */
+    private String source(Value value, String scratch) {
+        String allocated = frame.registers.get(value);
+        if (allocated != null) return allocated;
+        if (value.isConstant()) line("  li " + scratch + ", " + value.name());
+        else if (globals.containsKey(value.name())) line("  la " + scratch + ", " + globals.get(value.name()));
+        else if (frame.objects.containsKey(value)) addOffset(scratch, "$fp", frame.objects.get(value));
         else {
             Integer offset = frame.values.get(value);
             if (offset == null) throw new IllegalStateException("IR value has no storage: " + value);
-            memory("lw", register, "$fp", offset);
+            memory("lw", scratch, "$fp", offset);
         }
+        return scratch;
     }
 
-    private void save(Value value, String register) { memory("sw", register, "$fp", frame.values.get(value)); }
+    private void readInto(Value value, String target) { move(target, source(value, target)); }
+
+    private void save(Value value, String register) {
+        String target = frame.registers.get(value);
+        if (target == null) memory("sw", register, "$fp", frame.values.get(value));
+        else move(target, register);
+    }
+
+    private void move(String target, String from) {
+        if (!target.equals(from)) line("  move " + target + ", " + from);
+    }
+
+    private void op(String mnemonic, String target, String left, String right) {
+        line("  " + mnemonic + " " + target + ", " + left + ", " + right);
+    }
 
     private void normalize(Type type, String register) {
         if (type.equals(Type.I8) || type.equals(Type.I1)) {
@@ -262,13 +306,17 @@ public final class MipsGenerator {
     private void transfer(String instruction) { line("  " + instruction); line("  nop"); }
 
     private static final class Frame {
+        private final Map<Value, String> registers;
+        private final Map<Value, String> scalarRegisters = new HashMap<>();
+        private final Map<String, Integer> savedRegisters = new LinkedHashMap<>();
         private final Map<Value, Integer> objects = new HashMap<>();
         private final Map<Value, Integer> values = new HashMap<>();
         private int cursor;
         private final int size;
         private int nextEdge;
 
-        Frame(Function function) {
+        Frame(Function function, Map<Value, String> registers) {
+            this.registers = registers;
             int maximumArguments = 0;
             for (BasicBlock block : function.blocks()) {
                 for (Instruction instruction : block.instructions()) {
@@ -276,14 +324,22 @@ public final class MipsGenerator {
                 }
             }
             cursor = Math.multiplyExact(maximumArguments, 4);
-            for (Value parameter : function.parameters()) values.put(parameter, reserve(4));
+            for (Value parameter : function.parameters()) {
+                if (!registers.containsKey(parameter)) values.put(parameter, reserve(4));
+            }
             for (BasicBlock block : function.blocks()) {
                 for (Instruction instruction : block.instructions()) {
                     if (instruction instanceof Alloca allocation) {
-                        objects.put(allocation.result(), reserve(Math.max(1, bytes(allocation.allocatedType()))));
-                    } else if (instruction.result() != null) values.put(instruction.result(), reserve(4));
+                        String register = registers.get(allocation.result());
+                        if (register != null) scalarRegisters.put(allocation.result(), register);
+                        else objects.put(allocation.result(), reserve(Math.max(1, bytes(allocation.allocatedType()))));
+                    } else if (instruction.result() != null && !registers.containsKey(instruction.result())) {
+                        values.put(instruction.result(), reserve(4));
+                    }
                 }
             }
+            registers.values().stream().filter(r -> r.startsWith("$s")).distinct().sorted()
+                    .forEach(r -> savedRegisters.put(r, reserve(4)));
             size = align(Math.addExact(cursor, 8), 8);
         }
 

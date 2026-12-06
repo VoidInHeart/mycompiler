@@ -37,7 +37,7 @@ $javaSources = @(Get-ChildItem src/main/java -Recurse -Filter '*.java' | ForEach
 LLVM IR 使用独立的类型、指令、函数和基本块模型；MIPS 后端仅依赖 IR。
 默认流水线在基本块内和跨基本块传播常量、折叠表达式、消除重复计算与死赋值，并对可识别的自然循环执行展开、外提和归纳变量优化。
 支持函数调用与递归、数组与数组传参、静态局部变量、短路条件、循环、switch 贯穿以及字符转换。
-当前使用固定栈帧和临时值存栈，尚未实现寄存器分配。
+MIPS 后端默认做函数内全局寄存器分配。形参、IR 临时值和地址未逃逸的局部标量可以跨基本块保存在寄存器中，寄存器不足时溢出到栈。`-O0` 同时关闭 IR 优化和寄存器分配。
 设计和内部调用约定见 [docs/code-generation.md](docs/code-generation.md)。
 
 ## 使用 MARS 验证

@@ -13,7 +13,7 @@ import java.util.Set;
 import static org.buaa.ir.Ir.*;
 
 /** A snapshot of a function's CFG. Dominance and predecessors consider paths from entry. */
-final class ControlFlow {
+public final class ControlFlow {
     private final Map<BasicBlock, List<BasicBlock>> successors = new LinkedHashMap<>();
     private final Map<BasicBlock, List<BasicBlock>> predecessors = new HashMap<>();
     private final Map<BasicBlock, List<BasicBlock>> children = new HashMap<>();
@@ -79,7 +79,7 @@ final class ControlFlow {
         return a;
     }
 
-    private static List<BasicBlock> targets(BasicBlock block) {
+    public static List<BasicBlock> targets(BasicBlock block) {
         var instructions = block.instructions();
         if (instructions.isEmpty()) return List.of();
         Instruction term = instructions.get(instructions.size() - 1);

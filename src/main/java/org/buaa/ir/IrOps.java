@@ -8,10 +8,10 @@ import java.util.function.UnaryOperator;
 import static org.buaa.ir.Ir.*;
 
 /** The use and definition positions of the typed instruction set. */
-final class IrOps {
+public final class IrOps {
     private IrOps() { }
 
-    static List<Value> operands(Instruction instruction) {
+    public static List<Value> operands(Instruction instruction) {
         if (instruction instanceof Binary i) return List.of(i.left(), i.right());
         if (instruction instanceof Compare i) return List.of(i.left(), i.right());
         if (instruction instanceof Cast i) return List.of(i.operand());
@@ -49,7 +49,7 @@ final class IrOps {
     }
 
     /** Such stack slots can only be read or written by a direct load or store in this function. */
-    static Set<Value> privateScalars(Function function) {
+    public static Set<Value> privateScalars(Function function) {
         Set<Value> slots = new HashSet<>();
         Set<Value> escaped = new HashSet<>();
         for (BasicBlock block : function.blocks()) {
