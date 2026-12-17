@@ -73,16 +73,31 @@ public final class InductionOptimizerTest {
         checkLoops("int i=3;int j=2;while(i<99999){i=i+5;j=j+3;}return i+j;", 0);
         checkLoops("int n=get_int();int i=0;while(i<=n){i=i+1;}return i;", 1);
         checkLoops("int n=get_int();int i=0;while(i<n){i=i+2;}return i;", 1);
-        checkLoops("int n=get_int();int i=0;int s=0;while(i<n){s=s+i;i=i+1;}return s;", 1);
+        checkLoops("int n=get_int();int i=0;int s=0;while(i<n){s=s+i;i=i+1;}return s;", 0);
+        checkLoops("int n=get_int();int x=get_int();int i=0;int s=7;while(i<n){s=s+x;i=i+1;}return s;", 0);
+        checkLoops("int n=get_int();int i=7;int s=3;while(i>n){i=i-1;s=s-i*5;}return s+i;", 0);
+        checkLoops("int n=get_int();int i=2;int s=3;while(n>i){s=s+i+2;i=i+1;}return s+i;", 0);
+        checkLoops("int n=get_int();int i=0;int s=0;while(i<n){s=s+i*i;i=i+1;}return s;", 2);
+        checkLoops("int n=get_int();int i=0;int s=0;int t=0;while(i<n){s=s+i;t=t+s;i=i+1;}return t;", 2);
         checkLoops("int n=get_int();int i=0;while(i<n){put_int(i);i=i+1;}return i;", 1);
         checkLoops("int n=get_int();int i=0;while(i<n){n=n-1;i=i+1;}return i;", 1);
+        Function inclusive = checkLoops("int n=get_int();int x=get_int();int i=1;int s=0;"
+                + "while(i<=n){s=s+x;i=i+1;}return s;", 1);
+        require(all(inclusive).anyMatch(i -> i instanceof Binary b && b.operation() == BinaryOp.MUL),
+                "batch an inclusive loop using the total increment");
+        Function dynamic = checkLoops("int a=get_int();int d=get_int();int q=0;"
+                + "while(a>=d){q=q+1;a=a-d;}return q+a;", 1);
+        require(compareWith(dynamic, Predicate.SGT, 0)
+                        && all(dynamic).anyMatch(i -> i instanceof Binary b && b.operation() == BinaryOp.SDIV),
+                "guard the batch length calculation when the stride is unknown");
     }
 
-    private static void checkLoops(String body, int expected) {
+    private static Function checkLoops(String body, int expected) {
         Ir.Module module = IrPipeline.optimized().run(IrGeneratorTest.compile("int main(){" + body + "}"));
         IrGeneratorTest.verifyOptimized(module);
         Function f = module.functions().get(0);
         require(LoopOptimizer.naturalLoops(new ControlFlow(f), f).size() == expected, "loop count for " + body);
+        return f;
     }
 
     private static Function compile(String body) {

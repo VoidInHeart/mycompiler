@@ -28,6 +28,7 @@ public final class IrPipeline {
             if (changed) ScalarOptimizer.run(function, constants, effects);
             if (LoopOptimizer.unrollGroups(function)) ScalarOptimizer.run(function, constants, effects);
             if (LoopOptimizer.hoistCalls(function, effects)) ScalarOptimizer.run(function, constants, effects);
+            if (LoopOptimizer.optimizeBackedges(function)) ScalarOptimizer.run(function, constants, effects);
             if (RecursiveExpansion.run(function, effects)) ScalarOptimizer.run(function, constants, effects);
         }
         return module;

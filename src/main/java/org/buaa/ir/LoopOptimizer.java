@@ -2,6 +2,7 @@ package org.buaa.ir;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -72,6 +73,70 @@ final class LoopOptimizer {
             changed = true;
         }
         return changed;
+    }
+
+    /** Last loop pass: latch tests avoid an unconditional jump on every iteration.
+     * Keep the original header for zero trips, and for the tail of a grouped loop. */
+    static boolean optimizeBackedges(Function function) {
+        boolean changed = false;
+        for (NaturalLoop loop : naturalLoops(new ControlFlow(function), function)) {
+            SimpleLoop shape = simpleLoop(loop);
+            if (shape == null || straightLine(loop.header()).size() > 12 || headerValuesEscape(function, loop)) {
+                continue;
+            }
+            BasicBlock body = shape.body();
+            List<Instruction> iteration = straightLine(body);
+            if (iteration.size() <= 20 && iteration.stream().noneMatch(i -> i instanceof Call)) {
+                var stride = InductionOptimizer.unitStride(function, loop);
+                if (stride != null && straightLine(loop.header()).stream().allMatch(i ->
+                        i instanceof Compare || i instanceof Cast
+                                || i instanceof Load load && load.address().equals(stride.address()))) {
+                    groupDynamic(function, loop, shape, stride);
+                }
+            }
+            // Repeat the whole test, including any input or other effects, once after each body.
+            List<Instruction> code = body.instructions();
+            code.remove(code.size() - 1);
+            copy(function, loop.header().instructions(), new HashMap<>(), code);
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static void groupDynamic(Function function, NaturalLoop loop, SimpleLoop shape,
+                                     InductionOptimizer.UnitStride stride) {
+        List<Instruction> iteration = straightLine(shape.body());
+        int overhead = 8 + straightLine(loop.header()).size();
+        int factor = iteration.size() * 8 + overhead <= MAX_CLONED_INSTRUCTIONS ? 8 : 4;
+        BasicBlock setup = function.block();
+        BasicBlock group = function.block();
+        List<BasicBlock> order = function.blocks();
+        Collections.rotate(order.subList(order.indexOf(loop.header()), order.size()), 2);
+
+        // Only take the unsigned difference once the signed entry test has passed.
+        // In particular, a negative length must never turn into billions of iterations.
+        BasicBlock entry = loop.preheader();
+        entry.instructions().remove(entry.instructions().size() - 1);
+        Value start = function.temporary(Type.I32), taken = function.temporary(Type.I1);
+        entry.add(new Load(start, stride.address()));
+        entry.add(new Compare(taken, stride.predicate(), start, stride.bound()));
+        entry.add(new Branch(taken, setup, shape.exit()));
+
+        // For <= or >= the iteration at the bound belongs to the original tail.
+        // Do not adjust a signed endpoint by one, which could skip that iteration.
+        Value distance = function.temporary(Type.I32), tail = function.temporary(Type.I32);
+        Value end = function.temporary(Type.I32), skip = function.temporary(Type.I1);
+        setup.add(stride.ascending() ? new Binary(distance, BinaryOp.SUB, stride.bound(), start)
+                : new Binary(distance, BinaryOp.SUB, start, stride.bound()));
+        setup.add(new Binary(tail, BinaryOp.AND, distance, Value.constant(Type.I32, factor - 1)));
+        setup.add(new Binary(end, stride.ascending() ? BinaryOp.SUB : BinaryOp.ADD, stride.bound(), tail));
+        setup.add(new Compare(skip, Predicate.EQ, start, end));
+        setup.add(new Branch(skip, loop.header(), group));
+        for (int n = 0; n < factor; n++) copy(function, iteration, new HashMap<>(), group.instructions());
+        Value index = function.temporary(Type.I32), more = function.temporary(Type.I1);
+        group.add(new Load(index, stride.address()));
+        group.add(new Compare(more, Predicate.NE, index, end));
+        group.add(new Branch(more, group, loop.header()));
     }
 
     static List<NaturalLoop> naturalLoops(ControlFlow cfg, Function function) {

@@ -142,6 +142,41 @@ public final class MipsGeneratorTest {
                 int main(){int k=3;int x=7;while(k<102){k=k+5;x=x+2;}
                   printf("%d %d %d %d %d %d\\n",up(3,0),up(-3,2),down(7,3),down(2,4),k,x);return 0;}
                 """, "", "5 20 -20 8 103 47\n"));
+        cases.add(new Case("affine-sums", """
+                int up(int i,int n,int x){int s=7;int t=3;
+                  while(i<n){s=s+i*3+x;t=t-x;i=i+1;}return s+t+i;}
+                int down(int i,int n){int s=11;while(i>n){i=i-1;s=s-i*5;}return s+i;}
+                int nested(int a[],int n){int i=0;int s=0;
+                  while(i<n){int j=0;int x=a[i];while(j<n){s=s+x;j=j+1;}i=i+1;}return s;}
+                int main(){int a[3]={3,7,-2};
+                  printf("%d %d %d %d %d %d\\n",up(8,4,3),up(-2,5,9),down(5,-1),
+                    down(0,1),nested(a,3),up(2147483644,2147483647,1));return 0;}
+                """, "", "18 36 -35 11 24 -18\n"));
+        cases.add(new Case("loop-test-effects", """
+                int main(){int s=0;while(get_int()){s=s+get_int();}printf("%d %d\\n",s,get_int());return 0;}
+                """, "1\n7\n1\n5\n0\n81\n", "12 81\n"));
+        cases.add(new Case("inclusive-and-moving-bounds", """
+                int sum(int i,int n){int s=0;while(i<=n){s=s+i;i=i+1;}return s;}
+                int step(int i,int n){int s=0;while(n>=i){s=s+i;i=i+3;}return s+i;}
+                int meet(int i,int j){while(i<j){i=i+1;j=j-1;}return i*100+j;}
+                int main(){printf("%d %d %d %d %d\\n",sum(-2,4),sum(7,2),step(1,8),
+                  meet(0,11),meet(7,7));return 0;}
+                """, "", "7 0 22 605 707\n"));
+        cases.add(new Case("runtime-stride", """
+                int divide(int a,int d){int q=0;while(a>=d){a=a-d;q=q+1;}return q*100+a;}
+                int up(int i,int n,int d){while(i<=n){i=i+d;}return i;}
+                int until(int i,int n){int s=0;while(i!=n){s=s+1;i=i+1;}return s;}
+                int main(){printf("%d %d %d %d %d %d\\n",divide(23,5),divide(0,5),up(2,0,0),
+                  up(-2147483647-1,0,-1),up(-5,7,3),until(2147483646,-2147483647));return 0;}
+                """, "", "403 0 2 2147483647 10 3\n"));
+        cases.add(new Case("register-snapshots", """
+                int inc(int x){return x+1;}
+                int main(){int s=get_int();int t=0;int i=0;
+                  while(i<6){int old=s;s=s+1;t=t+old;i=i+1;}
+                  int before=s;s=s+3;int next=inc(s);
+                  printf("%d %d %d %d\\n",t,before,s,next);return 0;}
+                """, "2\n", "27 8 11 12\n"));
+        cases.add(dynamicGroups());
         cases.add(new Case("single-recursive-expansion", """
                 int fold(int x,int n){if(n==0)return x;if(n==1)return x+1;
                   int child=fold(x+1,n/2);
@@ -194,7 +229,8 @@ public final class MipsGeneratorTest {
                 if (jar != null && !jar.isBlank()) {
                     execute(Path.of(jar).toAbsolutePath(), output, test, false);
                     executed++;
-                    if (test.name().equals("classify") || test.name().equals("recursive-calls")) {
+                    if (test.name().equals("classify") || test.name().equals("recursive-calls")
+                            || test.name().equals("dynamic-groups")) {
                         execute(Path.of(jar).toAbsolutePath(), output, test, true);
                         executed++;
                     }
@@ -204,6 +240,33 @@ public final class MipsGeneratorTest {
         System.out.println("Passed MIPS generation for " + cases.size() + " programs; MARS executions: " + executed + ".");
         System.out.println("Artifacts: " + directory);
         if (executed == 0) System.out.println("Set MARS_JAR or pass the jar path to enable execution tests.");
+    }
+
+    private static Case dynamicGroups() {
+        StringBuilder source = new StringBuilder("""
+                int run(int n){int i=0;int s=1;int t=0;
+                  while(i<n){s=s*2+i;t=t+s;i=i+1;}
+                  while(i>0){s=s+i*i;i=i-1;}return s+t;}
+                int inclusive(int n){int i=0;int j=n;int s=1;
+                  while(i<=n){s=s*2+i;i=i+1;}
+                  while(j>=0){s=s+j*j;j=j-1;}return s;}
+                int main(){
+                """);
+        StringBuilder expected = new StringBuilder();
+        for (int n : new int[]{-1, 0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 35}) {
+            source.append("printf(\"%d %d\\n\",run(").append(n).append("),inclusive(").append(n).append("));");
+            int s = 1, t = 0;
+            for (int i = 0; i < n; i++) {
+                s = s * 2 + i;
+                t += s;
+            }
+            for (int i = n; i > 0; i--) s += i * i;
+            int sum = 1;
+            for (int i = 0; i <= n; i++) sum = sum * 2 + i;
+            for (int j = n; j >= 0; j--) sum += j * j;
+            expected.append(s + t).append(' ').append(sum).append('\n');
+        }
+        return new Case("dynamic-groups", source.append("return 0;}").toString(), "", expected.toString());
     }
 
     private static Case constantDivisors() {

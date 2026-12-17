@@ -6,6 +6,7 @@ import org.buaa.ir.IrOps;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -78,7 +79,46 @@ final class GlobalRegisterAllocator {
             for (Interval interval : live.out) interval.include(live.end);
             markAcrossCalls(block, live.out, intervals, slots);
         }
-        return assign(intervals);
+        Map<Value, String> registers = assign(intervals);
+        for (BasicBlock block : function.blocks()) {
+            coalesceScalars(block, blocks.get(block), slots, intervals, registers);
+        }
+        return registers;
+    }
+
+    /** A load may read its slot's register directly until the next write. An arithmetic
+     * result immediately stored into that slot can also be computed there. Never extend
+     * the allocated interval, cross a call, or clobber a snapshot still used later. */
+    private static void coalesceScalars(BasicBlock block, BlockLiveness live, Set<Value> slots,
+                                        Map<Value, Interval> intervals, Map<Value, String> registers) {
+        List<Instruction> code = block.instructions();
+        Map<Value, Integer> nextWrite = new HashMap<>();
+        int position = live.end - 1; // definition position, after the operands have been read
+        for (int i = code.size() - 1; i >= 0; i--, position -= 2) {
+            Instruction instruction = code.get(i);
+            if (instruction instanceof Store store && slots.contains(store.address())) {
+                Value slot = store.address();
+                int write = position;
+                if (i > 0 && code.get(i - 1) instanceof Binary b && b.result().equals(store.value())
+                        && share(b.result(), slot, nextWrite.getOrDefault(slot, live.end), intervals, registers)) {
+                    write = position - 2; // the binary instruction now overwrites the old value
+                }
+                nextWrite.put(slot, write);
+            } else if (instruction instanceof Load load && slots.contains(load.address())) {
+                share(load.result(), load.address(), nextWrite.getOrDefault(load.address(), live.end),
+                        intervals, registers);
+            }
+        }
+    }
+
+    private static boolean share(Value value, Value slot, int until, Map<Value, Interval> intervals,
+                                 Map<Value, String> registers) {
+        String register = registers.get(slot);
+        if (register == null) return false;
+        Interval temp = intervals.get(value), owner = intervals.get(slot);
+        if (temp.acrossCall || temp.end >= until || temp.start < owner.start || temp.end > owner.end) return false;
+        registers.put(value, register);
+        return true;
     }
 
     // A private scalar's address identifies its mutable contents. An alloca itself writes no value.
