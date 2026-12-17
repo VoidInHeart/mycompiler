@@ -26,6 +26,10 @@ final class LoopOptimizer {
     private record SimpleLoop(BasicBlock body, BasicBlock exit) { }
 
     static boolean run(Function function) {
+        return run(function, FunctionEffects.UNKNOWN);
+    }
+
+    static boolean run(Function function, FunctionEffects effects) {
         ControlFlow cfg = new ControlFlow(function);
         List<NaturalLoop> loops = naturalLoops(cfg, function);
         if (loops.isEmpty()) return false;
@@ -33,7 +37,7 @@ final class LoopOptimizer {
         boolean changed = false;
         // Inner-loop invariants can become candidates for hoisting out of an enclosing loop.
         for (NaturalLoop loop : loops) {
-            if (loop.preheader() != null) changed |= hoist(cfg, loop, privateScalars);
+            if (loop.preheader() != null) changed |= hoist(cfg, loop, privateScalars, effects);
         }
         for (NaturalLoop loop : loops) changed |= unroll(function, loop);
         return changed;
@@ -104,13 +108,24 @@ final class LoopOptimizer {
         return loops;
     }
 
-    private static boolean hoist(ControlFlow cfg, NaturalLoop loop, Set<Value> privateScalars) {
-        Set<Value> loopDefinitions = new HashSet<>();
+    private static Set<Value> writes(NaturalLoop loop, FunctionEffects effects) {
         Set<Value> written = new HashSet<>();
+        for (BasicBlock block : loop.blocks()) {
+            for (Instruction i : block.instructions()) {
+                if (i instanceof Store store) written.add(store.address());
+                if (i instanceof Call call) written.addAll(effects.writes(call));
+            }
+        }
+        return written;
+    }
+
+    private static boolean hoist(ControlFlow cfg, NaturalLoop loop, Set<Value> privateScalars,
+                                 FunctionEffects effects) {
+        Set<Value> loopDefinitions = new HashSet<>();
+        Set<Value> written = writes(loop, effects);
         for (BasicBlock block : loop.blocks()) {
             for (Instruction instruction : block.instructions()) {
                 if (instruction.result() != null) loopDefinitions.add(instruction.result());
-                if (instruction instanceof Store store) written.add(store.address());
             }
         }
         // Visit a dominator before its uses. Removing an invariant result from loopDefinitions
@@ -123,7 +138,7 @@ final class LoopOptimizer {
             BasicBlock block = pending.remove();
             if (!visited.add(block)) continue;
             block.instructions().removeIf(instruction -> {
-                if (!canSpeculate(instruction, privateScalars, written)
+                if (!canSpeculate(instruction, privateScalars, written, effects)
                         || IrOps.operands(instruction).stream().anyMatch(loopDefinitions::contains)) return false;
                 moved.add(instruction);
                 loopDefinitions.remove(instruction.result());
@@ -138,9 +153,11 @@ final class LoopOptimizer {
         return !moved.isEmpty();
     }
 
-    private static boolean canSpeculate(Instruction instruction, Set<Value> privateScalars, Set<Value> written) {
+    private static boolean canSpeculate(Instruction instruction, Set<Value> privateScalars, Set<Value> written,
+                                        FunctionEffects effects) {
         if (instruction instanceof Load load) {
-            return privateScalars.contains(load.address()) && !written.contains(load.address());
+            return (privateScalars.contains(load.address()) || effects.scalar(load.address()))
+                    && !written.contains(load.address());
         }
         if (instruction instanceof Binary binary) {
             if (binary.operation() == BinaryOp.SDIV || binary.operation() == BinaryOp.SREM) {
@@ -152,6 +169,59 @@ final class LoopOptimizer {
             return true;
         }
         return instruction instanceof Compare || instruction instanceof Cast || instruction instanceof Gep;
+    }
+
+    /** A read-only call can still trap or diverge. Run it only on the first taken edge of a while loop. */
+    static boolean hoistCalls(Function function, FunctionEffects effects) {
+        boolean changed = false;
+        Set<Value> slots = IrOps.privateScalars(function);
+        for (NaturalLoop loop : naturalLoops(new ControlFlow(function), function)) {
+            SimpleLoop shape = simpleLoop(loop);
+            if (shape == null) continue;
+            Set<Value> local = new HashSet<>();
+            for (BasicBlock block : loop.blocks()) {
+                for (Instruction i : block.instructions()) if (i.result() != null) local.add(i.result());
+            }
+            Set<Value> written = writes(loop, effects);
+            List<Instruction> moved = new ArrayList<>();
+            for (Instruction i : straightLine(shape.body())) {
+                if (i instanceof Call call) {
+                    if (call.result() == null || !effects.invariant(call, written)
+                            || call.arguments().stream().anyMatch(local::contains)) break;
+                    moved.add(call);
+                    local.remove(call.result());
+                } else if (i instanceof Store s && !slots.contains(s.address())
+                        || i instanceof Binary b && !canSpeculate(b, slots, written, effects)) {
+                    break; // Never move a potentially non-returning call past an observable effect or division.
+                }
+            }
+            if (moved.isEmpty()) continue;
+            // The first check is cloned. The original checks all later iterations. Avoid a phi
+            // at the body or exit if some other block needs a value computed by the check.
+            if (headerValuesEscape(function, loop)) continue;
+            BasicBlock once = function.block();
+            once.instructions().addAll(moved);
+            once.add(new Jump(shape.body()));
+            shape.body().instructions().removeAll(moved);
+            List<Instruction> first = loop.preheader().instructions();
+            first.remove(first.size() - 1);
+            Map<Value, Value> names = new HashMap<>();
+            copy(function, straightLine(loop.header()), names, first);
+            Branch test = (Branch) substitute(last(loop.header()), names);
+            first.add(test.whenTrue() == shape.body()
+                    ? new Branch(test.condition(), once, shape.exit())
+                    : new Branch(test.condition(), shape.exit(), once));
+            changed = true;
+        }
+        return changed;
+    }
+
+    static boolean headerValuesEscape(Function function, NaturalLoop loop) {
+        Set<Value> headerValues = new HashSet<>();
+        for (Instruction i : straightLine(loop.header())) if (i.result() != null) headerValues.add(i.result());
+        return function.blocks().stream().filter(b -> b != loop.header())
+                .flatMap(b -> b.instructions().stream()).flatMap(i -> IrOps.operands(i).stream())
+                .anyMatch(headerValues::contains);
     }
 
     private static SimpleLoop simpleLoop(NaturalLoop loop) {

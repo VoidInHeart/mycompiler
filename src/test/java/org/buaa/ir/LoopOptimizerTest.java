@@ -12,6 +12,7 @@ public final class LoopOptimizerTest {
         groupedLoops();
         lastHeaderValue();
         nestedLoops();
+        guardedCalls();
         System.out.println("Passed loop unrolling and loop-invariant motion checks.");
     }
 
@@ -127,6 +128,30 @@ public final class LoopOptimizerTest {
         require(f.blocks().get(0).instructions().stream()
                         .anyMatch(i -> i instanceof Binary b && b.operation() == BinaryOp.MUL),
                 "expression invariant in both loops moves to the outer preheader");
+    }
+
+    private static void guardedCalls() {
+        String prefix = """
+                int g;
+                int read(int x){return g+x;}
+                int rec(int x){if(x==0)return 0;return rec(x/2)+x;}
+                int main(){int n=get_int();int i=0;int r=0;
+                """;
+        for (boolean changesGlobal : List.of(false, true)) {
+            Ir.Module module = IrPipeline.optimized().run(IrGeneratorTest.compile(prefix +
+                    "while(i<n){r=r+rec(read(7));" + (changesGlobal ? "g=g+1;" : "") +
+                    "i=i+1;}return r;}"));
+            IrGeneratorTest.verifyOptimized(module);
+            Function main = module.functions().get(2);
+            ControlFlow flow = new ControlFlow(main);
+            var loops = LoopOptimizer.naturalLoops(flow, main);
+            require(loops.size() == 1, "the summation remains a loop");
+            long inside = loops.get(0).blocks().stream().flatMap(b -> b.instructions().stream())
+                    .filter(i -> i instanceof Call).count();
+            require(inside == (changesGlobal ? 2 : 0), "only stable reads and dependent calls may leave the loop");
+            require(main.blocks().get(0).instructions().stream().noneMatch(i -> i instanceof Call c
+                    && !c.callee().name().equals("get_int")), "zero iterations must skip the calls");
+        }
     }
 
     private static Function main(String source) {

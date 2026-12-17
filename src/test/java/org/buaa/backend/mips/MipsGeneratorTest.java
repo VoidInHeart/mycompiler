@@ -125,6 +125,38 @@ public final class MipsGeneratorTest {
                                 x+12,x+13,x+14,x+15,x+16,999));return 0;}
                 """, "1\n", "4539"));
 
+        cases.add(new Case("guarded-invariant-calls", """
+                int g;
+                int quotient(int n){return 45/n;}
+                int read(int n){return n+g;}
+                int sum(int n){int i=0;int s=0;while(i<n){s=s+quotient(n);i=i+1;}return s;}
+                int main(){int n=get_int();int i=0;int s=0;
+                  while(i<n){s=s+read(7);g=g+1;i=i+1;}
+                  printf("%d %d %d\\n",sum(0),sum(n),s);return 0;}
+                """, "3\n", "0 45 24\n"));
+        cases.add(new Case("counted-fast-forward", """
+                int up(int begin,int end){int i=begin;int j=5;
+                  while(i<end){i=i+1;j=j+3;}return j;}
+                int down(int begin,int end){int i=begin;int j=8;
+                  while(i>end){i=i-1;j=j-7;}return j;}
+                int main(){int k=3;int x=7;while(k<102){k=k+5;x=x+2;}
+                  printf("%d %d %d %d %d %d\\n",up(3,0),up(-3,2),down(7,3),down(2,4),k,x);return 0;}
+                """, "", "5 20 -20 8 103 47\n"));
+        cases.add(new Case("single-recursive-expansion", """
+                int fold(int x,int n){if(n==0)return x;if(n==1)return x+1;
+                  int child=fold(x+1,n/2);
+                  if(n%2==0)return child*2;return child-x;}
+                int main(){int n=get_int();printf("%d %d %d %d\\n",
+                  fold(3,0),fold(3,1),fold(3,n),fold(3,n+1));return 0;}
+                """, "8\n", "3 4 56 25\n"));
+        cases.add(constantDivisors());
+        cases.add(new Case("signed-residue-tests", """
+                void show(int x){int a=0;int b=0;int c=0;int d=0;int e=0;
+                  if(x%2==1)a=1;if(-1==x%2)b=1;if(x%4==0)c=1;if(x%8!=-3)d=1;if(x%4==4)e=1;
+                  printf("%d %d %d %d %d\\n",a,b,c,d,e);return;}
+                int main(){int x=get_int();show(x);show(-x);show(0);show(-2147483647-1);return 0;}
+                """, "11\n", "1 0 0 1 0\n0 1 0 0 0\n0 0 1 1 0\n0 0 1 1 0\n"));
+
         String jar = args.length == 0 ? System.getenv("MARS_JAR") : args[0];
         Path directory = Files.createTempDirectory("sysy-mips-tests-");
         int executed = 0;
@@ -137,6 +169,9 @@ public final class MipsGeneratorTest {
                 }
                 MipsGenerator backend = optimized ? new MipsGenerator() : new MipsGenerator(false);
                 String assembly = backend.generate(module);
+                if (optimized && test.name().equals("constant-divisors")) {
+                    require(!assembly.contains("  div "), "invariant divisors should use the high product");
+                }
                 require(assembly.contains(".globl main") && assembly.contains("__fn_main:"), "entry points");
                 if (test.name().equals("classify")) require(assembly.contains("lbu ") && assembly.contains("sb "), "packed unsigned char arrays");
                 String base = test.name() + (optimized ? "-opt" : "-O0");
@@ -169,6 +204,24 @@ public final class MipsGeneratorTest {
         System.out.println("Passed MIPS generation for " + cases.size() + " programs; MARS executions: " + executed + ".");
         System.out.println("Artifacts: " + directory);
         if (executed == 0) System.out.println("Set MARS_JAR or pass the jar path to enable execution tests.");
+    }
+
+    private static Case constantDivisors() {
+        int[] divisors = {3, -5, 7, 10, -31, 65537, 998244353, -1000000007, Integer.MAX_VALUE};
+        StringBuilder program = new StringBuilder("void show(int x){");
+        for (int d : divisors) {
+            program.append("printf(\"%d %d\\n\",x/(").append(d).append("),x%(").append(d).append("));");
+        }
+        program.append("return;} int main(){");
+        StringBuilder input = new StringBuilder(), expected = new StringBuilder();
+        for (int x : new int[]{Integer.MIN_VALUE, -1996488706, -998244354, -65537, -21, -1, 0,
+                1, 14, 65536, 998244353, 1996488707, Integer.MAX_VALUE}) {
+            program.append("show(get_int());");
+            input.append(x).append('\n');
+            for (int d : divisors) expected.append(x / d).append(' ').append(x % d).append('\n');
+        }
+        return new Case("constant-divisors", program.append("return 0;}").toString(),
+                input.toString(), expected.toString());
     }
 
     /** Exclude parameter setup and callee saves so that only the emitted basic blocks are compared. */

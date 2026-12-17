@@ -20,12 +20,15 @@ public final class IrPipeline {
                 constants.put(global.address(), Ir.Value.constant(global.objectType(), initial));
             }
         }
+        FunctionEffects effects = FunctionEffects.analyze(module);
         for (Ir.Function function : module.functions()) {
-            ScalarOptimizer.run(function, constants);
-            boolean changed = LoopOptimizer.run(function);
+            ScalarOptimizer.run(function, constants, effects);
+            boolean changed = LoopOptimizer.run(function, effects);
             changed |= InductionOptimizer.run(function);
-            if (changed) ScalarOptimizer.run(function, constants);
-            if (LoopOptimizer.unrollGroups(function)) ScalarOptimizer.run(function, constants);
+            if (changed) ScalarOptimizer.run(function, constants, effects);
+            if (LoopOptimizer.unrollGroups(function)) ScalarOptimizer.run(function, constants, effects);
+            if (LoopOptimizer.hoistCalls(function, effects)) ScalarOptimizer.run(function, constants, effects);
+            if (RecursiveExpansion.run(function, effects)) ScalarOptimizer.run(function, constants, effects);
         }
         return module;
     }

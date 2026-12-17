@@ -11,6 +11,7 @@ public final class ScalarOptimizerTest {
         propagationAndLiveness();
         commonExpressions();
         memoryAndCalls();
+        interproceduralEffects();
         integerSemantics();
         powerOfTwoDivision();
         System.out.println("Passed scalar optimization checks.");
@@ -97,6 +98,31 @@ public final class ScalarOptimizerTest {
         Function overflow = optimized("int main(){return (-2147483647-1)/-1;}");
         require(count(overflow, i -> i instanceof Binary b && b.operation() == BinaryOp.SDIV) == 1,
                 "overflowing signed division is left intact");
+    }
+
+    private static void interproceduralEffects() {
+        Ir.Module module = IrPipeline.optimized().run(IrGeneratorTest.compile("""
+                int g;
+                int rec(int x){if(x==0)return 1;return rec(x/2)+x;}
+                int read(){return g;}
+                int set(){g=g+1;return g;}
+                int relay(){return set();}
+                int input(){return get_int();}
+                int fetch(int a[]){return a[0];}
+                int main(){int a[1]={1};int n=get_int();int r=rec(n);int b=fetch(a);
+                  g=6;int first=read();relay();relay();int second=read();a[0]=2;
+                  return r+rec(n)+input()+input()+first+second+b+fetch(a)+g;}
+                """));
+        IrGeneratorTest.verifyOptimized(module);
+        Function main = module.functions().get(module.functions().size() - 1);
+        require(count(main, i -> i instanceof Call c && c.callee().name().equals("rec")) == 1,
+                "identical recursive calls with no memory dependencies share a result");
+        for (String name : List.of("read", "relay", "input", "fetch")) {
+            require(count(main, i -> i instanceof Call c && c.callee().name().equals(name)) == 2,
+                    "do not reuse calls involving mutable data or I/O: " + name);
+        }
+        require(count(main, i -> i instanceof Load l && l.address().name().startsWith("@")) == 1,
+                "a transitive write invalidates global facts");
     }
 
     private static void powerOfTwoDivision() {

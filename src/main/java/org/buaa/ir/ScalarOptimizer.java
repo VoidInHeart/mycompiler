@@ -20,6 +20,10 @@ final class ScalarOptimizer {
     }
 
     static boolean run(Function function, Map<Value, Value> globalConstants) {
+        return run(function, globalConstants, FunctionEffects.UNKNOWN);
+    }
+
+    static boolean run(Function function, Map<Value, Value> globalConstants, FunctionEffects effects) {
         if (function.blocks().isEmpty()) return false;
         boolean anyChange = false;
         boolean changed;
@@ -27,8 +31,8 @@ final class ScalarOptimizer {
             ControlFlow cfg = new ControlFlow(function);
             changed = function.blocks().removeIf(block -> !cfg.reachable().contains(block));
             Set<Value> slots = IrOps.privateScalars(function);
-            Map<BasicBlock, Map<Value, Value>> incoming = memoryFacts(function, cfg, slots);
-            changed |= simplify(function, cfg, slots, globalConstants, incoming);
+            Map<BasicBlock, Map<Value, Value>> incoming = memoryFacts(function, cfg, slots, effects);
+            changed |= simplify(function, cfg, slots, globalConstants, incoming, effects);
             changed |= removeUnusedResults(function, slots);
             // Folding a conditional drops edges. The old graph safely overestimates liveness.
             changed |= removeDeadStores(function, cfg, slots);
@@ -39,7 +43,7 @@ final class ScalarOptimizer {
 
     /** A fact means that this exact address contains this SSA value on every incoming path. */
     private static Map<BasicBlock, Map<Value, Value>> memoryFacts(Function function, ControlFlow cfg,
-                                                                  Set<Value> slots) {
+                                                                  Set<Value> slots, FunctionEffects effects) {
         Map<BasicBlock, Map<Value, Value>> incoming = new HashMap<>(), outgoing = new HashMap<>();
         BasicBlock entry = function.blocks().get(0);
         ArrayDeque<BasicBlock> pending = new ArrayDeque<>();
@@ -60,7 +64,7 @@ final class ScalarOptimizer {
             }
             if (facts == null) facts = new HashMap<>();
             incoming.put(block, Map.copyOf(facts));
-            for (Instruction instruction : block.instructions()) updateMemory(facts, instruction, slots);
+            for (Instruction instruction : block.instructions()) updateMemory(facts, instruction, slots, effects);
             Map<Value, Value> previous = outgoing.get(block);
             // When a new edge invalidates a known value, a load can instead name its own SSA
             // result. Keep only surviving equalities, so cyclic paths can discard facts only.
@@ -72,23 +76,30 @@ final class ScalarOptimizer {
         return incoming;
     }
 
-    private static void updateMemory(Map<Value, Value> facts, Instruction instruction, Set<Value> slots) {
+    private static void updateMemory(Map<Value, Value> facts, Instruction instruction, Set<Value> slots,
+                                     FunctionEffects effects) {
         if (instruction instanceof Store store) {
-            if (!slots.contains(store.address())) facts.keySet().retainAll(slots);
+            if (!slots.contains(store.address()) && !effects.scalar(store.address())) {
+                facts.keySet().removeIf(a -> !slots.contains(a) && !effects.scalar(a));
+            }
             facts.put(store.address(), store.value());
-        } else if (instruction instanceof Call) {
-            facts.keySet().retainAll(slots);
+        } else if (instruction instanceof Call call) {
+            if (!effects.reusable(call)) {
+                Set<Value> writes = effects.writes(call);
+                facts.keySet().removeIf(a -> !slots.contains(a) && (!effects.scalar(a) || writes.contains(a)));
+            }
         } else if (instruction instanceof Load load) {
             facts.putIfAbsent(load.address(), load.result());
         }
     }
 
-    private record Expression(Object operation, Type type, Value left, Value right) { }
+    private record Expression(Object operation, Type type, List<Value> operands) { }
     private record Visit(BasicBlock block, List<Expression> leaving) { }
 
     /** A dominator-tree scope makes an expression available only where its definition executes first. */
     private static boolean simplify(Function function, ControlFlow cfg, Set<Value> slots,
-                                    Map<Value, Value> constants, Map<BasicBlock, Map<Value, Value>> incoming) {
+                                    Map<Value, Value> constants, Map<BasicBlock, Map<Value, Value>> incoming,
+                                    FunctionEffects effects) {
         Map<Value, Value> replacements = new HashMap<>();
         Map<Value, Instruction> defs = new HashMap<>();
         Map<Expression, Value> expressions = new HashMap<>();
@@ -103,20 +114,23 @@ final class ScalarOptimizer {
             }
             BasicBlock block = visit.block();
             Map<Value, Value> memory = new HashMap<>(incoming.get(block));
+            Map<Value, Binary> remainders = new HashMap<>();
             List<Expression> introduced = new ArrayList<>();
             List<Instruction> rewritten = new ArrayList<>(block.instructions().size());
             for (Instruction original : block.instructions()) {
                 Instruction instruction = IrOps.rewrite(original, v -> replacements.getOrDefault(v, v));
                 if (instruction instanceof Binary b) instruction = combineOffsets(b, defs);
+                if (instruction instanceof Compare c) instruction = remainderTest(function, c, remainders, rewritten);
                 Value equivalent = fold(instruction, defs);
                 if (instruction instanceof Load load) {
                     equivalent = constants.getOrDefault(load.address(), memory.get(load.address()));
                     if (equivalent != null) equivalent = replacements.getOrDefault(equivalent, equivalent);
                 }
                 if (equivalent == null && instruction instanceof Binary binary) {
+                    if (binary.operation() == BinaryOp.SREM) remainders.put(binary.result(), binary);
                     instruction = reduceStrength(function, binary, defs, rewritten);
                 }
-                Expression key = expression(instruction);
+                Expression key = expression(instruction, effects);
                 if (equivalent == null && key != null) {
                     equivalent = expressions.putIfAbsent(key, instruction.result());
                     if (equivalent == null) introduced.add(key);
@@ -131,7 +145,7 @@ final class ScalarOptimizer {
                             instruction = new Jump(number(branch.condition()) != 0 ? branch.whenTrue() : branch.whenFalse());
                         }
                     }
-                    updateMemory(memory, instruction, slots);
+                    updateMemory(memory, instruction, slots, effects);
                     if (instruction.result() != null) defs.put(instruction.result(), instruction);
                     rewritten.add(instruction);
                     changed |= !instruction.equals(original);
@@ -145,7 +159,7 @@ final class ScalarOptimizer {
         return changed;
     }
 
-    private static Expression expression(Instruction instruction) {
+    private static Expression expression(Instruction instruction, FunctionEffects effects) {
         if (instruction instanceof Binary b) {
             return key(b.operation(), b.result().type(), b.left(), b.right(),
                     b.operation() == BinaryOp.ADD || b.operation() == BinaryOp.MUL || b.operation() == BinaryOp.AND);
@@ -154,14 +168,17 @@ final class ScalarOptimizer {
             return key(c.predicate(), c.result().type(), c.left(), c.right(),
                     c.predicate() == Predicate.EQ || c.predicate() == Predicate.NE);
         }
-        if (instruction instanceof Cast c) return new Expression(c.operation(), c.result().type(), c.operand(), null);
-        if (instruction instanceof Gep g) return new Expression(Gep.class, g.result().type(), g.base(), g.index());
+        if (instruction instanceof Cast c) return new Expression(c.operation(), c.result().type(), List.of(c.operand()));
+        if (instruction instanceof Gep g) return new Expression(Gep.class, g.result().type(), List.of(g.base(), g.index()));
+        if (instruction instanceof Call c && c.result() != null && effects.reusable(c)) {
+            return new Expression(c.callee(), c.result().type(), c.arguments());
+        }
         return null;
     }
 
     private static Expression key(Object operation, Type type, Value left, Value right, boolean commutative) {
         return commutative && left.name().compareTo(right.name()) > 0
-                ? new Expression(operation, type, right, left) : new Expression(operation, type, left, right);
+                ? new Expression(operation, type, List.of(right, left)) : new Expression(operation, type, List.of(left, right));
     }
 
     private record Offset(Value base, int constant) { }
@@ -258,6 +275,22 @@ final class ScalarOptimizer {
                 yield left.equals(right) ? left : null;
             }
         };
+    }
+
+    /** Equality against x % 2^k only needs the low k bits and, for a nonzero residue, the sign. */
+    private static Compare remainderTest(Function function, Compare c, Map<Value, Binary> remainders,
+                                         List<Instruction> before) {
+        if (c.predicate() != Predicate.EQ && c.predicate() != Predicate.NE) return c;
+        Value residue = c.left().isConstant() ? c.left() : c.right();
+        if (!residue.isConstant()) return c;
+        Binary rem = remainders.get(c.left().isConstant() ? c.right() : c.left());
+        if (rem == null || !rem.result().type().equals(Type.I32) || !rem.right().isConstant()) return c;
+        int divisor = number(rem.right()), expected = number(residue);
+        if (divisor <= 1 || Integer.bitCount(divisor) != 1 || expected <= -divisor || expected >= divisor) return c;
+        int mask = (divisor - 1) | (expected == 0 ? 0 : Integer.MIN_VALUE);
+        Value masked = function.temporary(Type.I32);
+        before.add(new Binary(masked, BinaryOp.AND, rem.left(), Value.constant(Type.I32, mask)));
+        return new Compare(c.result(), c.predicate(), masked, Value.constant(Type.I32, expected & mask));
     }
 
     private static Binary reduceStrength(Function function, Binary b, Map<Value, Instruction> defs,

@@ -29,7 +29,7 @@ final class InductionOptimizer {
         for (NaturalLoop loop : LoopOptimizer.naturalLoops(cfg, function)) {
             if (!countedShape(loop)) continue;
             Analysis analysis = new Analysis(function, loop);
-            changed |= analysis.reduce();
+            changed |= analysis.fastForward() || analysis.reduce();
         }
         return changed;
     }
@@ -146,6 +146,63 @@ final class InductionOptimizer {
                         trueContinues ? predicate : negate(predicate), trueContinues);
             }
             return null;
+        }
+
+        /** Collapse independent i32 recurrences. The original entry check still guards zero trips. */
+        boolean fastForward() {
+            Test test = test();
+            if (test == null || loop.blocks().size() != 2 || LoopOptimizer.headerValuesEscape(function, loop)) {
+                return false;
+            }
+            long count = tripCount(test);
+            int step = test.counter().step();
+            if (count < 0) {
+                // A strict unit step reaches the invariant bound before signed wraparound.
+                if (!(step == 1 && test.continues() == Predicate.SLT
+                        || step == -1 && test.continues() == Predicate.SGT)) return false;
+                Definition limit = definitions.get(test.bound());
+                if (limit != null && loop.blocks().contains(limit.block())) return false;
+            }
+            for (BasicBlock block : loop.blocks()) {
+                for (Instruction i : block.instructions()) {
+                    if (i instanceof Store store) {
+                        if (!counters.containsKey(store.address())) return false;
+                    } else if (i instanceof Load load) {
+                        if (!counters.containsKey(load.address())) return false;
+                    } else if (i instanceof Binary binary) {
+                        if (binary.operation() != BinaryOp.ADD && binary.operation() != BinaryOp.SUB) return false;
+                    } else if (!(i instanceof Compare || i instanceof Cast || i.terminator())) return false;
+                }
+            }
+            Branch branch = (Branch) last(loop.header());
+            BasicBlock exit = branch.whenTrue() == latch ? branch.whenFalse() : branch.whenTrue();
+            List<Instruction> body = latch.instructions();
+            body.clear();
+            Value trips = constant((int) count);
+            if (count < 0 && counters.size() > 1) {
+                Value start = function.temporary(Type.I32);
+                body.add(new Load(start, test.counter().address()));
+                trips = function.temporary(Type.I32);
+                body.add(step == 1 ? new Binary(trips, BinaryOp.SUB, test.bound(), start)
+                        : new Binary(trips, BinaryOp.SUB, start, test.bound()));
+            }
+            for (Counter counter : counters.values()) {
+                if (count < 0 && counter == test.counter()) {
+                    body.add(new Store(test.bound(), counter.address()));
+                    continue;
+                }
+                // Both the original updates and this product wrap modulo 2^32, even for
+                // a dynamic trip count larger than INT_MAX.
+                Value old = function.temporary(Type.I32);
+                Value delta = function.temporary(Type.I32);
+                Value result = function.temporary(Type.I32);
+                body.add(new Load(old, counter.address()));
+                body.add(new Binary(delta, BinaryOp.MUL, trips, constant(counter.step())));
+                body.add(new Binary(result, BinaryOp.ADD, old, delta));
+                body.add(new Store(result, counter.address()));
+            }
+            body.add(new Jump(exit));
+            return true;
         }
 
         boolean reduce() {

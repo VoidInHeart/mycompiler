@@ -4,6 +4,7 @@ import static org.buaa.ir.Ir.*;
 
 public final class InductionOptimizerTest {
     public static void main(String[] args) {
+        fastForward();
         Function scaled = compile("int i=1; while(i<100){put_int(i*7); i=i+3;} return 0;");
         Value original = updateAddress(scaled);
         require(InductionOptimizer.run(scaled), "strength-reduce a scaled induction variable");
@@ -64,6 +65,24 @@ public final class InductionOptimizerTest {
                 all(phases).noneMatch(i -> i instanceof Binary b && b.operation() == BinaryOp.MUL),
                 "reduce pre- and post-increment scaled uses of two simultaneous counters");
         System.out.println("Passed induction checks (scaled recurrences, live exits, condition replacement, overflow).");
+    }
+
+    private static void fastForward() {
+        checkLoops("int n=get_int();int i=2;int j=7;while(i<n){i=i+1;j=j-3;}return i+j;", 0);
+        checkLoops("int n=get_int();int i=17;while(i>n){i=i-1;}return i;", 0);
+        checkLoops("int i=3;int j=2;while(i<99999){i=i+5;j=j+3;}return i+j;", 0);
+        checkLoops("int n=get_int();int i=0;while(i<=n){i=i+1;}return i;", 1);
+        checkLoops("int n=get_int();int i=0;while(i<n){i=i+2;}return i;", 1);
+        checkLoops("int n=get_int();int i=0;int s=0;while(i<n){s=s+i;i=i+1;}return s;", 1);
+        checkLoops("int n=get_int();int i=0;while(i<n){put_int(i);i=i+1;}return i;", 1);
+        checkLoops("int n=get_int();int i=0;while(i<n){n=n-1;i=i+1;}return i;", 1);
+    }
+
+    private static void checkLoops(String body, int expected) {
+        Ir.Module module = IrPipeline.optimized().run(IrGeneratorTest.compile("int main(){" + body + "}"));
+        IrGeneratorTest.verifyOptimized(module);
+        Function f = module.functions().get(0);
+        require(LoopOptimizer.naturalLoops(new ControlFlow(f), f).size() == expected, "loop count for " + body);
     }
 
     private static Function compile(String body) {

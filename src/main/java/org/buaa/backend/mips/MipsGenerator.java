@@ -1,9 +1,11 @@
 package org.buaa.backend.mips;
 
 import org.buaa.ir.Ir;
+import org.buaa.ir.IrOps;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.buaa.ir.Ir.*;
@@ -63,33 +65,78 @@ public final class MipsGenerator {
 
     private void function(Function function) {
         this.function = function;
-        frame = new Frame(function, allocateRegisters ? GlobalRegisterAllocator.allocate(function) : Map.of());
+        frame = new Frame(function, allocateRegisters, definitions);
         line("");
         line("# @" + function.signature().name() + ", frame=" + frame.size + " bytes");
         label(functionLabel(function.signature().name()));
-        addOffset("$sp", "$sp", -frame.size);
-        memory("sw", "$ra", "$sp", frame.size - 4);
-        memory("sw", "$fp", "$sp", frame.size - 8);
-        line("  move $fp, $sp");
-        frame.savedRegisters.forEach((register, offset) -> memory("sw", register, "$fp", offset));
+        if (frame.size != 0) addOffset("$sp", "$sp", -frame.size);
+        if (frame.saveReturn) memory("sw", "$ra", "$sp", frame.size - 4);
+        if (!allocateRegisters) {
+            memory("sw", "$fp", "$sp", frame.size - 8);
+            line("  move $fp, $sp");
+        }
+        frame.savedRegisters.forEach((register, offset) -> memory("sw", register, frame.base, offset));
         for (int i = 0; i < function.parameters().size(); i++) {
             Value parameter = function.parameters().get(i);
             String target = destination(parameter, "$t0");
-            memory("lw", target, "$fp", Math.addExact(frame.size, Math.multiplyExact(i, 4)));
+            if (i < frame.argumentRegisters) move(target, "$a" + i);
+            else memory("lw", target, frame.base, Math.addExact(frame.size, frame.argumentOffset(i)));
             normalize(parameter.type(), target);
             save(parameter, target);
         }
-        for (BasicBlock block : function.blocks()) {
+        List<BasicBlock> blocks = function.blocks();
+        for (int b = 0; b < blocks.size(); b++) {
+            BasicBlock block = blocks.get(b);
             label(blockLabel(block));
-            for (Instruction instruction : block.instructions()) instruction(instruction);
+            BasicBlock next = b + 1 < blocks.size() ? blocks.get(b + 1) : null;
+            List<Instruction> code = block.instructions();
+            for (int i = 0; i < code.size(); i++) {
+                Instruction current = code.get(i);
+                if (allocateRegisters && current instanceof Jump j && j.target() == next) continue;
+                if (allocateRegisters && next == null && current instanceof Return r) {
+                    if (r.value() != null) readInto(r.value(), "$v0");
+                } else if (frame.shortBranches && current instanceof Compare c && i + 1 < code.size()
+                        && code.get(i + 1) instanceof Branch br && br.condition().equals(c.result())
+                        && frame.uses.get(c.result()) == 1) {
+                    branch(br, c, next);
+                    i++;
+                } else if (frame.shortBranches && current instanceof Branch br) {
+                    branch(br, null, next);
+                } else instruction(current);
+            }
         }
         label(returnLabel());
-        frame.savedRegisters.forEach((register, offset) -> memory("lw", register, "$fp", offset));
-        line("  move $sp, $fp");
-        memory("lw", "$ra", "$sp", frame.size - 4);
-        memory("lw", "$fp", "$sp", frame.size - 8);
-        addOffset("$sp", "$sp", frame.size);
+        frame.savedRegisters.forEach((register, offset) -> memory("lw", register, frame.base, offset));
+        if (!allocateRegisters) line("  move $sp, $fp");
+        if (frame.saveReturn) memory("lw", "$ra", "$sp", frame.size - 4);
+        if (!allocateRegisters) memory("lw", "$fp", "$sp", frame.size - 8);
+        if (frame.size != 0) addOffset("$sp", "$sp", frame.size);
         transfer("jr $ra");
+    }
+
+    /** Branch directly on a single-use comparison and let the adjacent successor fall through. */
+    private void branch(Branch branch, Compare comparison, BasicBlock next) {
+        boolean equal = false;
+        String left, right;
+        if (comparison == null) {
+            left = source(branch.condition(), "$t0");
+            right = "$zero";
+        } else {
+            left = source(comparison.left(), "$t0");
+            right = source(comparison.right(), "$t1");
+            Predicate predicate = comparison.predicate();
+            equal = predicate == Predicate.EQ || predicate == Predicate.SLE || predicate == Predicate.SGE;
+            if (predicate != Predicate.EQ && predicate != Predicate.NE) {
+                boolean reverse = predicate == Predicate.SGT || predicate == Predicate.SLE;
+                op("slt", "$t2", reverse ? right : left, reverse ? left : right);
+                left = "$t2";
+                right = "$zero";
+            }
+        }
+        boolean invert = next == branch.whenTrue();
+        BasicBlock target = invert ? branch.whenFalse() : branch.whenTrue();
+        transfer((equal != invert ? "beq " : "bne ") + left + ", " + right + ", " + blockLabel(target));
+        if (!invert && next != branch.whenFalse()) transfer("j " + blockLabel(branch.whenFalse()));
     }
 
     private void instruction(Instruction instruction) {
@@ -165,6 +212,21 @@ public final class MipsGenerator {
 
     private void binary(Binary i, String target) {
         String left = source(i.left(), "$t0");
+        if (allocateRegisters && i.right().isConstant()) {
+            int n = Integer.parseInt(i.right().name());
+            if (i.operation() == BinaryOp.ADD || i.operation() == BinaryOp.SUB) {
+                int offset = i.operation() == BinaryOp.ADD ? n : -n;
+                if (shortImmediate(offset)) {
+                    op("addiu", target, left, Integer.toString(offset));
+                    return;
+                }
+            }
+            if ((i.operation() == BinaryOp.SDIV || i.operation() == BinaryOp.SREM)
+                    && i.result().type().equals(Type.I32) && Integer.bitCount(Math.abs(n)) > 1) {
+                divideConstant(left, target, n, i.operation() == BinaryOp.SREM);
+                return;
+            }
+        }
         String shift = switch (i.operation()) {
             case SHL -> "sll";
             case LSHR -> "srl";
@@ -203,11 +265,52 @@ public final class MipsGenerator {
         }
     }
 
+    /** For d = |divisor|, k = floor(log2 d), round 2^(32+k)/d up. The error in
+     * the scaled product is below 2^(-k-1) < 1/d. A negative dividend therefore
+     * needs exactly one added to the floor, even when divisible (d is not a power of two). */
+    private void divideConstant(String dividend, String target, int divisor, boolean remainder) {
+        int d = Math.abs(divisor);
+        if (remainder && (1L << 31) / d <= 2) {
+            // The magnitude fits in an unsigned word, including abs(INT_MIN). At most
+            // two subtractions suffice. Once the divisor exceeds the residue, zero it.
+            op("sra", "$t8", dividend, "31");
+            op("xor", "$t2", dividend, "$t8");
+            op("subu", "$t2", "$t2", "$t8");
+            line("  li $t1, " + d);
+            for (int n = 0; n < 2; n++) {
+                op("sltu", "$t0", "$t2", "$t1");
+                op("movn", "$t1", "$zero", "$t0");
+                op("subu", "$t2", "$t2", "$t1");
+            }
+            op("xor", target, "$t2", "$t8");
+            op("subu", target, target, "$t8");
+            return;
+        }
+        int shift = 31 - Integer.numberOfLeadingZeros(d);
+        int multiplier = (int) ((1L << (32 + shift)) / d + 1);
+        // The multiplier's high bit is set. Signed mult used m - 2^32, so restore the
+        // missing dividend in the high half. Keep it intact until the final write.
+        line("  li $t1, " + multiplier);
+        line("  mult " + dividend + ", $t1");
+        line("  mfhi $t2");
+        op("addu", "$t2", "$t2", dividend);
+        op("sra", "$t2", "$t2", Integer.toString(shift));
+        op("srl", "$t1", dividend, "31");
+        op("addu", "$t2", "$t2", "$t1");
+        if (remainder) {
+            line("  li $t1, " + d);
+            line("  mult $t2, $t1");
+            line("  mflo $t2");
+            op("subu", target, dividend, "$t2");
+        } else if (divisor < 0) op("subu", target, "$zero", "$t2");
+        else move(target, "$t2");
+    }
+
     private void call(Call call) {
         if (definitions.containsKey(call.callee().name())) {
             for (int i = 0; i < call.arguments().size(); i++) {
-                String value = source(call.arguments().get(i), "$t0");
-                memory("sw", value, "$sp", Math.multiplyExact(i, 4));
+                if (i < frame.argumentRegisters) readInto(call.arguments().get(i), "$a" + i);
+                else memory("sw", source(call.arguments().get(i), "$t0"), "$sp", frame.argumentOffset(i));
             }
             transfer("jal " + functionLabel(call.callee().name()));
         } else {
@@ -236,13 +339,14 @@ public final class MipsGenerator {
     private String source(Value value, String scratch) {
         String allocated = frame.registers.get(value);
         if (allocated != null) return allocated;
+        if (allocateRegisters && value.isConstant() && value.name().equals("0")) return "$zero";
         if (value.isConstant()) line("  li " + scratch + ", " + value.name());
         else if (globals.containsKey(value.name())) line("  la " + scratch + ", " + globals.get(value.name()));
-        else if (frame.objects.containsKey(value)) addOffset(scratch, "$fp", frame.objects.get(value));
+        else if (frame.objects.containsKey(value)) addOffset(scratch, frame.base, frame.objects.get(value));
         else {
             Integer offset = frame.values.get(value);
             if (offset == null) throw new IllegalStateException("IR value has no storage: " + value);
-            memory("lw", scratch, "$fp", offset);
+            memory("lw", scratch, frame.base, offset);
         }
         return scratch;
     }
@@ -251,7 +355,7 @@ public final class MipsGenerator {
 
     private void save(Value value, String register) {
         String target = frame.registers.get(value);
-        if (target == null) memory("sw", register, "$fp", frame.values.get(value));
+        if (target == null) memory("sw", register, frame.base, frame.values.get(value));
         else move(target, register);
     }
 
@@ -269,7 +373,7 @@ public final class MipsGenerator {
         }
     }
 
-    /** $t8 is reserved for expanded stack offsets; it never holds an IR value. */
+    /** $t8 is scratch for large stack offsets and sign masks; it never holds an IR value. */
     private void memory(String operation, String register, String base, int offset) {
         if (shortImmediate(offset)) line("  " + operation + " " + register + ", " + offset + "(" + base + ")");
         else {
@@ -315,15 +419,39 @@ public final class MipsGenerator {
         private final int size;
         private int nextEdge;
 
-        Frame(Function function, Map<Value, String> registers) {
-            this.registers = registers;
+        private final String base;
+        private final int argumentRegisters;
+        private final boolean saveReturn;
+        private final boolean shortBranches;
+        private final Map<Value, Integer> uses = new HashMap<>();
+
+        Frame(Function function, boolean optimized, Map<String, Signature> definitions) {
+            registers = optimized ? GlobalRegisterAllocator.allocate(function) : Map.of();
+            // The outgoing argument area is reserved once. $sp stays fixed throughout the body.
+            base = optimized ? "$sp" : "$fp";
+            argumentRegisters = optimized ? 4 : 0;
+            boolean callsFunction = false;
+            long units = 0;
             int maximumArguments = 0;
             for (BasicBlock block : function.blocks()) {
                 for (Instruction instruction : block.instructions()) {
-                    if (instruction instanceof Call call) maximumArguments = Math.max(maximumArguments, call.arguments().size());
+                    units++;
+                    if (optimized) {
+                        for (Value use : IrOps.operands(instruction)) uses.merge(use, 1, Integer::sum);
+                    }
+                    if (instruction instanceof Call call) {
+                        units += call.arguments().size();
+                        if (definitions.containsKey(call.callee().name())) callsFunction = true;
+                        if (!optimized || definitions.containsKey(call.callee().name())) {
+                            maximumArguments = Math.max(maximumArguments, call.arguments().size());
+                        }
+                    }
                 }
             }
-            cursor = Math.multiplyExact(maximumArguments, 4);
+            // Budget 32 real instructions per IR operation or argument, including pseudo-op expansion.
+            shortBranches = optimized && units < 1024;
+            saveReturn = !optimized || callsFunction;
+            cursor = Math.multiplyExact(Math.max(0, maximumArguments - argumentRegisters), 4);
             for (Value parameter : function.parameters()) {
                 if (!registers.containsKey(parameter)) values.put(parameter, reserve(4));
             }
@@ -340,8 +468,10 @@ public final class MipsGenerator {
             }
             registers.values().stream().filter(r -> r.startsWith("$s")).distinct().sorted()
                     .forEach(r -> savedRegisters.put(r, reserve(4)));
-            size = align(Math.addExact(cursor, 8), 8);
+            size = align(Math.addExact(cursor, optimized ? (saveReturn ? 4 : 0) : 8), 8);
         }
+
+        int argumentOffset(int index) { return Math.multiplyExact(index - argumentRegisters, 4); }
 
         private int reserve(int bytes) {
             cursor = align(cursor, 4);
